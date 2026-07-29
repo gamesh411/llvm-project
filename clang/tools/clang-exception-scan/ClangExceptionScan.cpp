@@ -16,6 +16,7 @@
 #include "CallGraphGeneratorConsumer.h"
 #include "CollectExceptionInfo.h"
 #include "NoexceptApplier.h"
+#include "NoexceptDependeeConsumer.h"
 #include "TypeMappingConsumer.h"
 #include "USRMappingConsumer.h"
 
@@ -549,7 +550,23 @@ int main(int argc, const char **argv) {
     return 1; // Exit if the phase failed
   }
 
-  // --- Phase 2: Call Graph Generation ---
+  // --- Phase 2: Noexcept Dependee Collection ---
+  // Single parallel pass over TUs. Conditional noexcept clauses are local AST
+  // facts, so this phase does not need a fixpoint iteration.
+  std::atomic<bool> NoexceptDependeeChanged{false};
+  auto NoexceptDependeeFactory =
+      std::make_unique<NoexceptDependeeActionFactory>(GEI);
+  AnalysisPhaseResult NoexceptDependeeResult = runAnalysisPhaseParallel(
+      "NoexceptDependee", *Compilations, SourcePaths,
+      NoexceptDependeeFactory.get(), NoexceptDependeeChanged,
+      GEI.TUDependencies);
+  if (!NoexceptDependeeResult.FailedFiles.empty()) {
+    sync_errs << "Warning: NoexceptDependee failed for "
+              << NoexceptDependeeResult.FailedFiles.size()
+              << " file(s), continuing.\n";
+  }
+
+  // --- Phase 3: Call Graph Generation ---
   std::atomic<bool> CallGraphGenerationChanged{false};
   auto CallGraphGeneratorFactory =
       std::make_unique<CallGraphGeneratorActionFactory>(
@@ -575,7 +592,7 @@ int main(int argc, const char **argv) {
     sync_outs << "- " << Path << "\n";
   }
 
-  // --- Phase 2.5: Type Mapping ---
+  // --- Phase 4: Type Mapping ---
   std::atomic<bool> TypeMappingChanged{false};
   auto TypeMappingFactory = std::make_unique<TypeMappingActionFactory>(GEI);
   bool TypeMappingSuccess = runAnalysisUntilFixedPoint(
@@ -586,7 +603,7 @@ int main(int argc, const char **argv) {
     return 1; // Exit if the phase failed
   }
 
-  // --- Phase 3: Main Analysis ---
+  // --- Phase 5: Main Analysis ---
   std::atomic<bool> ExceptionAnalyzerChanged{false};
   auto ExceptionAnalyzerFactory =
       std::make_unique<ExceptionAnalyzerActionFactory>(
