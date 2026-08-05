@@ -1097,7 +1097,13 @@ int main(int argc, const char **argv) {
         std::vector<TUDiffResult> TUResults(AffectedTUs.size());
         std::atomic<size_t> DiffProgress{0};
 
-        {
+        // The text dump is diagnostic and expensive: it parses both versions
+        // of every affected translation unit, a second time after the
+        // call-site collection below has already parsed both, and on Open3D
+        // that is 17% of all the parsing the tool does. Nothing in the
+        // measurement reads it - the numbers come from ast_diff_callsites.txt
+        // - so it is off unless asked for.
+        if (ASTTextDump) {
           ScopedPhaseTimer Timer("ast-diff dump (both parses)");
           llvm::DefaultThreadPool Pool;
           for (size_t I = 0; I < AffectedTUs.size(); ++I) {
@@ -1213,7 +1219,11 @@ int main(int argc, const char **argv) {
 
         sync_outs.flush();
 
-        if (AnyMeaningful) {
+        if (!ASTTextDump) {
+          sync_outs << "AST text dump skipped (pass --ast-text-dump for "
+                       "ast_diff.txt and ast_diff_decls.txt).\n";
+          DiffOut << "AST text dump skipped; run with --ast-text-dump.\n";
+        } else if (AnyMeaningful) {
           sync_outs << "AST diff written to: " << DiffPath << " ("
                     << TotalMeaningfulLines << " meaningful diff pairs)\n";
         } else {
@@ -1290,10 +1300,41 @@ int main(int argc, const char **argv) {
             std::vector<TUCallResult> CallResults(AffectedTUs.size());
             std::atomic<size_t> CallProgress{0};
 
+            // Collect and compare a bounded number of translation units at a
+            // time rather than collecting all of them and then comparing all
+            // of them.
+            //
+            // A CallSiteRecord is eleven strings, several of them USRs, which
+            // reach 59 000 characters on template-heavy code, and there is one
+            // per call site per parse. Holding every translation unit's worth
+            // at once made this phase the whole memory profile of the tool:
+            // taskflow sat flat at 3.6 GB through the five analysis phases and
+            // then climbed to 13.8 GB here in forty seconds. The peak was the
+            // total number of call sites in the project, which is exactly the
+            // quantity that grows when the tool is pointed at something bigger.
+            //
+            // Nothing in the comparison crosses translation units - it reads
+            // CallResults[I] and writes aggregate counters - so the barrier
+            // between the two loops was never needed. Batching keeps the diff
+            // small and the output byte-identical, which matters more here than
+            // elegance: the comparison below is 350 lines of pairing logic that
+            // has been wrong before.
+            //
+            // Two batches per thread keeps the pool saturated while bounding
+            // the peak. This is the constant to lower if a project runs out of
+            // memory before it runs out of patience.
+            const size_t CallBatchSize =
+                2 * std::max(1u, llvm::hardware_concurrency().compute_thread_count());
+
+            for (size_t BatchBegin = 0; BatchBegin < AffectedTUs.size();
+                 BatchBegin += CallBatchSize) {
+            const size_t BatchEnd =
+                std::min(BatchBegin + CallBatchSize, AffectedTUs.size());
+
             {
               ScopedPhaseTimer Timer("ast-diff callsites (both parses)");
               llvm::DefaultThreadPool Pool;
-              for (size_t I = 0; I < AffectedTUs.size(); ++I) {
+              for (size_t I = BatchBegin; I < BatchEnd; ++I) {
                 Pool.async([&, I] {
                   IntrusiveRefCntPtr<llvm::vfs::FileSystem> LocalRealVFS =
                       llvm::vfs::createPhysicalFileSystem();
@@ -1319,7 +1360,7 @@ int main(int argc, const char **argv) {
             }
 
             // Compare results sequentially.
-            for (size_t I = 0; I < AffectedTUs.size(); ++I) {
+            for (size_t I = BatchBegin; I < BatchEnd; ++I) {
               const std::string &File = AffectedTUs[I];
               if (CallResults[I].AlreadyBroken)
                 ++UnparsableTUs;
@@ -1679,6 +1720,14 @@ int main(int argc, const char **argv) {
               }
             }
 
+            // Everything this batch had to say is in CallsOut and the counters
+            // now, so let the records go before the next batch is read in.
+            // Leaving them alive is what the batching exists to avoid.
+            for (size_t I = BatchBegin; I < BatchEnd; ++I)
+              CallResults[I] = TUCallResult{};
+
+            } // batch
+
             sync_outs << "Call sites report: " << CallsPath << " ("
                       << SpecGains << " noexcept gained, " << SpecLosses
                       << " noexcept lost, " << OverloadChanges
@@ -1744,10 +1793,17 @@ int main(int argc, const char **argv) {
                    << TotalNotThrowingNoSpec << "\n";
             SumOut << "Files rewritten by applier: " << RewrittenFiles.size()
                    << "\n\n";
-            SumOut << "Declarations that gained noexcept: "
-                   << (DeclsInSystemHeaders + DeclsInUserCode) << "\n";
-            SumOut << "  In system headers: " << DeclsInSystemHeaders << "\n";
-            SumOut << "  In user code: " << DeclsInUserCode << "\n\n";
+            // Say it was not counted rather than printing a zero, which reads
+            // the same as having looked and found none.
+            if (!ASTTextDump) {
+              SumOut << "Declarations that gained noexcept: not counted "
+                        "(--ast-text-dump is off)\n\n";
+            } else {
+              SumOut << "Declarations that gained noexcept: "
+                     << (DeclsInSystemHeaders + DeclsInUserCode) << "\n";
+              SumOut << "  In system headers: " << DeclsInSystemHeaders << "\n";
+              SumOut << "  In user code: " << DeclsInUserCode << "\n\n";
+            }
             SumOut << "Call site changes: "
                    << (SpecGains + SpecLosses + OverloadChanges +
                        NewCallTargets)

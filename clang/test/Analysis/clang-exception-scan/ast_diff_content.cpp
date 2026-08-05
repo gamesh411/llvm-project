@@ -5,7 +5,7 @@
 // RUN: %gen_compdb %s > %t.json
 // RUN: rm -rf %t.output
 // RUN: mkdir -p %t.output
-// RUN: %clang_exception_scan --ast-diff %t.json %t.output
+// RUN: %clang_exception_scan --ast-diff --ast-text-dump %t.json %t.output
 //
 // Verify the AST diff output contains the meaningful template change.
 // RUN: cat %t.output/ast_diff.txt | FileCheck %s --check-prefix=CHECK-DIFF
