@@ -22,12 +22,14 @@
 
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendAction.h"
 #include "clang/Tooling/JSONCompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/ThreadPool.h"
@@ -36,7 +38,9 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -116,15 +120,37 @@ public:
                                 std::atomic<bool> &ChangedFlag)
           : GCG_(GCG), ChangedFlag_(ChangedFlag) {}
 
+      // Seeds the analyzer with every function the translation unit defines.
+      // Only functions at the very top of the TU used to be seeded, so a
+      // function inside a namespace or a class was analyzed only when some
+      // seeded function reached it. One that nothing calls was left out
+      // entirely, and since real code declares almost everything inside a
+      // namespace or a class, that excluded most of the population. Being
+      // uncalled does not make a function uninteresting: a trait such as
+      // is_nothrow_copy_constructible asks for its specification without
+      // calling it, and std::function picks its storage on the answer.
+      class FunctionSeeder : public RecursiveASTVisitor<FunctionSeeder> {
+      public:
+        explicit FunctionSeeder(ASTBasedExceptionAnalyzer &Analyzer)
+            : Analyzer_(Analyzer) {}
+
+        bool VisitFunctionDecl(FunctionDecl *FD) {
+          // A template pattern has no exception behaviour of its own; its
+          // instantiations are reached through their call sites.
+          if (!FD->isDependentContext())
+            Analyzer_.analyzeFunction(FD);
+          return true;
+        }
+
+      private:
+        ASTBasedExceptionAnalyzer &Analyzer_;
+      };
+
       void HandleTranslationUnit(ASTContext &Context) override {
         // In the main analysis run, use the AST-based analyzer
         ASTBasedExceptionAnalyzer ExceptionAnalyzer(Context, GCG_);
-        for (auto const *TopLevelDecl :
-             Context.getTranslationUnitDecl()->decls()) {
-          if (auto *FD = dyn_cast<FunctionDecl>(TopLevelDecl)) {
-            ExceptionAnalyzer.analyzeFunction(FD);
-          }
-        }
+        FunctionSeeder(ExceptionAnalyzer)
+            .TraverseDecl(Context.getTranslationUnitDecl());
         if (ExceptionAnalyzer.hasChanged()) {
           ChangedFlag_.store(true, std::memory_order_release);
         }
@@ -183,6 +209,79 @@ private:
 
 static SynchronizedOstream sync_outs(llvm::outs());
 static SynchronizedOstream sync_errs(llvm::errs());
+
+/// Wall-clock time spent in each phase, so that the cost of a run can be
+/// attributed rather than guessed at.
+///
+/// The times are wall clock and most phases drive a thread pool, so they
+/// overlap with nothing but each other and their sum is the run. What they do
+/// not say is how much of each phase was parallel: a phase that is slow
+/// because it is serialised looks the same here as one that is slow because
+/// there is genuinely more work. The iteration count is reported alongside for
+/// that reason, since a fixed-point phase that runs many iterations is
+/// re-parsing the same translation units each time.
+class PhaseTimings {
+public:
+  void record(llvm::StringRef Name, double Seconds) {
+    std::lock_guard<std::mutex> Lock(Mutex_);
+    auto It = Index_.find(Name.str());
+    if (It == Index_.end()) {
+      Index_.emplace(Name.str(), Entries_.size());
+      Entries_.push_back({Name.str(), Seconds, 1});
+      return;
+    }
+    Entries_[It->second].Seconds += Seconds;
+    ++Entries_[It->second].Count;
+  }
+
+  void report(llvm::raw_ostream &OS) const {
+    double Total = 0;
+    for (const auto &E : Entries_)
+      Total += E.Seconds;
+    if (Total <= 0)
+      return;
+    OS << "\n=== Phase timings (wall clock) ===\n";
+    for (const auto &E : Entries_) {
+      OS << llvm::format("%-34s %9.2fs  %5.1f%%", E.Name.c_str(), E.Seconds,
+                         100.0 * E.Seconds / Total);
+      if (E.Count > 1)
+        OS << llvm::format("  (%u runs)", E.Count);
+      OS << "\n";
+    }
+    OS << llvm::format("%-34s %9.2fs\n", static_cast<const char *>("total"),
+                       Total);
+  }
+
+private:
+  struct Entry {
+    std::string Name;
+    double Seconds = 0;
+    unsigned Count = 0;
+  };
+  std::vector<Entry> Entries_;
+  std::map<std::string, size_t> Index_;
+  mutable std::mutex Mutex_;
+};
+
+static PhaseTimings phase_timings;
+
+/// Times the enclosing scope into \ref phase_timings.
+class ScopedPhaseTimer {
+public:
+  explicit ScopedPhaseTimer(llvm::StringRef Name)
+      : Name_(Name.str()), Start_(std::chrono::steady_clock::now()) {}
+  ~ScopedPhaseTimer() {
+    phase_timings.record(Name_, std::chrono::duration<double>(
+                                    std::chrono::steady_clock::now() - Start_)
+                                    .count());
+  }
+  ScopedPhaseTimer(const ScopedPhaseTimer &) = delete;
+  ScopedPhaseTimer &operator=(const ScopedPhaseTimer &) = delete;
+
+private:
+  std::string Name_;
+  std::chrono::steady_clock::time_point Start_;
+};
 
 struct AnalysisPhaseResult {
   std::vector<std::string> ChangedFiles;
@@ -276,14 +375,19 @@ AnalysisPhaseResult runAnalysisPhaseParallel(
   Pool.wait(); // Wait for the monitor task
   sync_outs << "Monitor task finished\n";
 
+  // The test was inverted and the success line unconditional, so a phase
+  // announced "succeeded for all 589 file(s)" while its own progress line said
+  // 88 had failed, and printed "Error: failed for 0 file(s)" on a clean run.
+  // Coverage has to be reported per project rather than averaged away, which
+  // that made impossible to do from the log.
   uint64_t FailedCount = AnalysisPhaseResult.FailedFiles.size();
-  if (FailedCount == 0u) {
+  if (FailedCount != 0u) {
     sync_errs << "Error: " << PhaseName << " failed for " << FailedCount
+              << " of " << SourceFiles.size() << " file(s).\n";
+  } else {
+    sync_outs << PhaseName << " succeeded for all " << SourceFiles.size()
               << " file(s).\n";
   }
-
-  sync_outs << PhaseName << " succeeded for all " << SourceFiles.size()
-            << " file(s).\n";
 
   return AnalysisPhaseResult;
 }
@@ -336,14 +440,19 @@ AnalysisPhaseResult runAnalysisPhaseSequential(
   llvm::outs() << std::string(80, ' ') << '\r';
   llvm::outs().flush();
 
+  // The test was inverted and the success line unconditional, so a phase
+  // announced "succeeded for all 589 file(s)" while its own progress line said
+  // 88 had failed, and printed "Error: failed for 0 file(s)" on a clean run.
+  // Coverage has to be reported per project rather than averaged away, which
+  // that made impossible to do from the log.
   uint64_t FailedCount = AnalysisPhaseResult.FailedFiles.size();
-  if (FailedCount == 0u) {
+  if (FailedCount != 0u) {
     sync_errs << "Error: " << PhaseName << " failed for " << FailedCount
+              << " of " << SourceFiles.size() << " file(s).\n";
+  } else {
+    sync_outs << PhaseName << " succeeded for all " << SourceFiles.size()
               << " file(s).\n";
   }
-
-  sync_outs << PhaseName << " succeeded for all " << SourceFiles.size()
-            << " file(s).\n";
   ;
 
   return AnalysisPhaseResult;
@@ -369,11 +478,14 @@ bool runAnalysisUntilFixedPoint(
   std::vector<std::string> WorkList{SourcePaths};
   while (AnalysisSuccess && !WorkList.empty()) {
     ++Iteration;
-    sync_outs << PhaseName << " #" << Iteration << '\n';
+    sync_outs << PhaseName << " #" << Iteration << " (" << WorkList.size()
+              << " TUs)\n";
     ChangedFlag.store(false, std::memory_order_release);
-    AnalysisPhaseResult AnalysisPhaseResult =
-        PhaseRunner(PhaseName, Compilations, WorkList, Factory, ChangedFlag,
-                    TUDependencies);
+    AnalysisPhaseResult AnalysisPhaseResult = [&] {
+      ScopedPhaseTimer Timer(PhaseName);
+      return PhaseRunner(PhaseName, Compilations, WorkList, Factory,
+                         ChangedFlag, TUDependencies);
+    }();
     if (AnalysisPhaseResult.FailedFiles.size() > 0) {
       sync_errs << "Warning: " << PhaseName << " failed for "
                 << AnalysisPhaseResult.FailedFiles.size()
@@ -593,11 +705,19 @@ int main(int argc, const char **argv) {
   }
 
   // --- Phase 4: Type Mapping ---
+  // Runs in parallel. The other sequential phase, MainAnalysis, has to be
+  // sequential to keep its work list small: the change flag is global, so a
+  // parallel run cannot tell which translation unit caused a change and has to
+  // re-queue every dependent of all of them. That reason does not apply here.
+  // Nothing ever sets TypeMappingChanged, so this phase always reaches its
+  // fixed point in one pass and there is no work list to attribute. Its only
+  // shared write is CatchTypeToDescendants, under its own mutex; everything
+  // else the visitor holds is per translation unit.
   std::atomic<bool> TypeMappingChanged{false};
   auto TypeMappingFactory = std::make_unique<TypeMappingActionFactory>(GEI);
   bool TypeMappingSuccess = runAnalysisUntilFixedPoint(
       "TypeMapping", *Compilations, SortedSourcePaths, TypeMappingFactory.get(),
-      TypeMappingChanged, GEI.TUDependencies, runAnalysisPhaseSequential);
+      TypeMappingChanged, GEI.TUDependencies, runAnalysisPhaseParallel);
   if (!TypeMappingSuccess) {
     sync_errs << "Type mapping failed, stopping analysis...\n";
     return 1; // Exit if the phase failed
@@ -701,9 +821,12 @@ int main(int argc, const char **argv) {
     Opts.AllowedPathPrefix = AllowedPrefix;
     Opts.IncludeSystemHeaders = false;
 
-    llvm::StringMap<std::string> RewrittenFiles;
-    auto ApplierFactory =
-        std::make_unique<NoexceptApplierActionFactory>(GEI, RewrittenFiles, Opts);
+    NoexceptInsertions Insertions;
+    RefusedFunctions Refused;
+    CReachableFiles CFiles;
+    std::mutex InsertionsMutex;
+    auto ApplierFactory = std::make_unique<NoexceptApplierActionFactory>(
+        GEI, Insertions, Refused, CFiles, InsertionsMutex, Opts);
 
     size_t ApplyIdx = 0;
     for (const std::string &File : SortedSourcePaths) {
@@ -724,6 +847,8 @@ int main(int argc, const char **argv) {
     llvm::sys::path::append(AppliedDir, "applied");
     llvm::sys::fs::create_directories(AppliedDir);
 
+    llvm::StringMap<std::string> RewrittenFiles =
+        materializeRewrites(Insertions, Refused, CFiles);
     for (const auto &[OrigPath, Content] : RewrittenFiles) {
       SmallString<128> OutPath(AppliedDir);
       llvm::sys::path::append(OutPath, llvm::sys::path::filename(OrigPath));
@@ -745,11 +870,15 @@ int main(int argc, const char **argv) {
     DiffOpts.AllowedPathPrefix = ProjectRoot;
     DiffOpts.IncludeSystemHeaders = IncludeSystemHeaders;
 
-    llvm::StringMap<std::string> RewrittenFiles;
+    NoexceptInsertions Insertions;
+    RefusedFunctions Refused;
+    CReachableFiles CFiles;
+    std::mutex InsertionsMutex;
     auto ApplierFactory = std::make_unique<NoexceptApplierActionFactory>(
-        GEI, RewrittenFiles, DiffOpts);
+        GEI, Insertions, Refused, CFiles, InsertionsMutex, DiffOpts);
 
     {
+      ScopedPhaseTimer Timer("ast-diff rewrite");
       std::atomic<size_t> ApplierProgress{0};
       llvm::DefaultThreadPool Pool;
       for (const std::string &File : SortedSourcePaths) {
@@ -768,6 +897,12 @@ int main(int argc, const char **argv) {
       }
       Pool.wait();
     }
+
+    const llvm::StringMap<std::string> RewrittenFiles =
+        materializeRewrites(Insertions, Refused, CFiles);
+
+    sync_outs << "Headers also reached by C translation units, left alone: "
+              << CFiles.size() << "\n";
 
     if (RewrittenFiles.empty()) {
       sync_outs << "No files were rewritten — no AST diff to produce.\n";
@@ -834,8 +969,10 @@ int main(int argc, const char **argv) {
       sync_outs << "TUs affected by rewrites: " << AffectedTUs.size() << " of "
                 << SortedSourcePaths.size() << "\n";
 
-      // Build overlay VFS with rewritten files at their original paths.
-      auto OverlayVFS = buildOverlayVFS(RewrittenFiles);
+      // Overlay VFS with the rewritten files at their original paths. Each
+      // worker builds its own: ClangTool::run sets the working directory on
+      // the file system it is handed, so sharing one across the thread pool
+      // races on that state.
       IntrusiveRefCntPtr<llvm::vfs::FileSystem> RealVFS =
           llvm::vfs::createPhysicalFileSystem();
 
@@ -867,6 +1004,7 @@ int main(int argc, const char **argv) {
         std::atomic<size_t> DiffProgress{0};
 
         {
+          ScopedPhaseTimer Timer("ast-diff dump (both parses)");
           llvm::DefaultThreadPool Pool;
           for (size_t I = 0; I < AffectedTUs.size(); ++I) {
             Pool.async([&, I] {
@@ -876,7 +1014,7 @@ int main(int argc, const char **argv) {
               std::string ASTBefore =
                   dumpAST(*Compilations, File, LocalRealVFS);
               std::string ASTAfter =
-                  dumpAST(*Compilations, File, OverlayVFS);
+                  dumpAST(*Compilations, File, buildOverlayVFS(RewrittenFiles));
 
               size_t Done = DiffProgress.fetch_add(1) + 1;
               if (Done % 100 == 0 || Done == AffectedTUs.size())
@@ -1029,6 +1167,14 @@ int main(int argc, const char **argv) {
         // identity (source locations), then compare before/after.
         unsigned NewCallTargets = 0;
         unsigned OverloadChanges = 0;
+        unsigned RemovedTargets = 0;
+        unsigned SpecGains = 0;
+        unsigned SpecLosses = 0;
+        unsigned AmbiguousSites = 0;
+        unsigned BranchFlips = 0;
+        unsigned AmbiguousBranches = 0;
+        unsigned BrokenTUs = 0;
+        unsigned UnparsableTUs = 0;
         {
           SmallString<128> CallsPath(OutputDirPath);
           llvm::sys::path::append(CallsPath, "ast_diff_callsites.txt");
@@ -1041,20 +1187,34 @@ int main(int argc, const char **argv) {
             struct TUCallResult {
               std::vector<CallSiteRecord> Before;
               std::vector<CallSiteRecord> After;
+              std::vector<ConstantBranchRecord> BranchesBefore;
+              std::vector<ConstantBranchRecord> BranchesAfter;
+              bool BrokenByRewrite = false;
+              bool AlreadyBroken = false;
+              std::string RewriteError;
             };
             std::vector<TUCallResult> CallResults(AffectedTUs.size());
             std::atomic<size_t> CallProgress{0};
 
             {
+              ScopedPhaseTimer Timer("ast-diff callsites (both parses)");
               llvm::DefaultThreadPool Pool;
               for (size_t I = 0; I < AffectedTUs.size(); ++I) {
                 Pool.async([&, I] {
                   IntrusiveRefCntPtr<llvm::vfs::FileSystem> LocalRealVFS =
                       llvm::vfs::createPhysicalFileSystem();
+                  ParseOutcome BeforeOutcome, AfterOutcome;
                   CallResults[I].Before = collectCallSites(
-                      *Compilations, AffectedTUs[I], LocalRealVFS);
+                      *Compilations, AffectedTUs[I], LocalRealVFS,
+                      &BeforeOutcome, &CallResults[I].BranchesBefore);
                   CallResults[I].After = collectCallSites(
-                      *Compilations, AffectedTUs[I], OverlayVFS);
+                      *Compilations, AffectedTUs[I],
+                      buildOverlayVFS(RewrittenFiles), &AfterOutcome,
+                      &CallResults[I].BranchesAfter);
+                  CallResults[I].BrokenByRewrite =
+                      AfterOutcome.HadErrors && !BeforeOutcome.HadErrors;
+                  CallResults[I].AlreadyBroken = BeforeOutcome.HadErrors;
+                  CallResults[I].RewriteError = std::move(AfterOutcome.FirstError);
                   size_t Done = CallProgress.fetch_add(1) + 1;
                   if (Done % 100 == 0 || Done == AffectedTUs.size())
                     sync_outs << "ast-diff callsites: " << Done << "/"
@@ -1067,41 +1227,220 @@ int main(int argc, const char **argv) {
             // Compare results sequentially.
             for (size_t I = 0; I < AffectedTUs.size(); ++I) {
               const std::string &File = AffectedTUs[I];
+              if (CallResults[I].AlreadyBroken)
+                ++UnparsableTUs;
+              if (CallResults[I].BrokenByRewrite) {
+                ++BrokenTUs;
+                CallsOut << "  SKIPPED (rewrite broke the parse) " << File
+                         << "\n    first error: " << CallResults[I].RewriteError
+                         << "\n\n";
+                continue;
+              }
               const auto &Before = CallResults[I].Before;
               const auto &After = CallResults[I].After;
 
-              auto MakeKey = [](const CallSiteRecord &R) {
-                return R.CallerLoc + "|" + R.CallLoc + "|" + R.CalleeName;
+              // A site key identifies the call expression, not the target, so
+              // a bucket can hold several records: the members of an overload
+              // set considered at one location, the several constructions a
+              // single expression performs, or the calls a macro expands to.
+              // Matching a bucket's records by USR resolves them; matching by
+              // name alone, as this used to, pairs unrelated declarations
+              // that merely share a name and a line.
+              auto BucketBy = [](const std::vector<CallSiteRecord> &Rs) {
+                std::map<std::string, std::vector<const CallSiteRecord *>> M;
+                for (const auto &R : Rs)
+                  M[R.siteKey()].push_back(&R);
+                return M;
+              };
+              auto BeforeBuckets = BucketBy(Before);
+              auto AfterBuckets = BucketBy(After);
+
+              auto ReportRemoved = [&](const CallSiteRecord *BR,
+                                       const std::string &File) {
+                ++RemovedTargets;
+                CallsOut << "  REMOVED TARGET in " << File << "\n";
+                CallsOut << "    caller: " << BR->CallerName << " ("
+                         << BR->CallerLoc << ")\n";
+                CallsOut << "    call at: " << BR->CallLoc << "\n";
+                CallsOut << "    callee: " << BR->CalleeName << " "
+                         << BR->CalleeSig << "\n";
+                CallsOut << "    was defined at: " << BR->CalleeLoc << "\n\n";
               };
 
-              llvm::StringMap<const CallSiteRecord *> BeforeMap;
-              for (const auto &R : Before)
-                BeforeMap[MakeKey(R)] = &R;
+              for (const auto &[Key, ARecs] : AfterBuckets) {
+                auto BIt = BeforeBuckets.find(Key);
+                const std::vector<const CallSiteRecord *> Empty;
+                const auto &BRecs =
+                    BIt == BeforeBuckets.end() ? Empty : BIt->second;
 
-              llvm::StringMap<const CallSiteRecord *> AfterMap;
-              for (const auto &R : After)
-                AfterMap[MakeKey(R)] = &R;
+                // Pair up the records the two parses agree on, and compare
+                // only their exception specifications. Same USR means the
+                // same declaration, so any difference here is real.
+                std::map<std::string, std::vector<const CallSiteRecord *>> ByUSR;
+                for (const auto *BR : BRecs)
+                  ByUSR[BR->CalleeUSR].push_back(BR);
 
-              for (const auto &[Key, AR] : AfterMap) {
-                auto It = BeforeMap.find(Key);
-                if (It == BeforeMap.end()) {
-                  ++NewCallTargets;
-                  CallsOut << "  NEW TARGET in " << File << "\n";
-                  CallsOut << "    caller: " << AR->CallerName << " ("
-                           << AR->CallerLoc << ")\n";
-                  CallsOut << "    call at: " << AR->CallLoc << "\n";
-                  CallsOut << "    callee: " << AR->CalleeName << " "
-                           << AR->CalleeSig << "\n";
-                  CallsOut << "    defined at: " << AR->CalleeLoc << "\n\n";
-                  continue;
+                // One key can hold several records for a single callee: the
+                // enclosing template is instantiated more than once, and the
+                // call is collected once per instantiation. Which before
+                // record belongs to which after record is not recoverable, so
+                // the group is compared as a whole. Pairing them off in
+                // arbitrary order instead manufactures a matched gain and loss
+                // out of a group whose composition never changed, which is how
+                // a specification appeared to be lost by adding noexcept.
+                auto ReportSpecGroup =
+                    [&](const std::vector<const CallSiteRecord *> &Bs,
+                        const std::vector<const CallSiteRecord *> &As) {
+                      auto Count = [](const auto &Rs, ExceptionSpecState S) {
+                        unsigned N = 0;
+                        for (const auto *R : Rs)
+                          N += R->CalleeSpec == S ? 1 : 0;
+                        return N;
+                      };
+                      unsigned BN = Count(Bs, ExceptionSpecState::Nothrow);
+                      unsigned AN = Count(As, ExceptionSpecState::Nothrow);
+                      unsigned BKnown =
+                          BN + Count(Bs, ExceptionSpecState::MayThrow);
+                      unsigned AKnown =
+                          AN + Count(As, ExceptionSpecState::MayThrow);
+                      // A specification Clang never needed is simply absent, so
+                      // the two parses can resolve different numbers of them.
+                      // That says which specifications were demanded, not what
+                      // the code does, and the counts are not comparable.
+                      if (BKnown == 0 || AKnown == 0 || BKnown != AKnown)
+                        return;
+                      if (BN == AN)
+                        return;
+
+                      unsigned Delta = AN > BN ? AN - BN : BN - AN;
+                      const CallSiteRecord *AR = As.front();
+                      if (AN > BN) {
+                        SpecGains += Delta;
+                        CallsOut << "  NOEXCEPT GAINED in " << File << "\n";
+                      } else {
+                        SpecLosses += Delta;
+                        CallsOut << "  NOEXCEPT LOST in " << File << "\n";
+                      }
+                      CallsOut << "    caller: " << AR->CallerName << " ("
+                               << AR->CallerLoc << ")\n";
+                      CallsOut << "    call at: " << AR->CallLoc << "\n";
+                      CallsOut << "    callee: " << AR->CalleeName << " "
+                               << AR->CalleeSig << " @ " << AR->CalleeLoc
+                               << "\n";
+                      // The counts, not the printed types: a dependent
+                      // specification prints as it was written whatever it
+                      // resolved to, so the signature above is the same on both
+                      // sides and only this line says what moved.
+                      CallsOut << "    nothrow among " << AKnown
+                               << " resolved specification(s): " << BN << " -> "
+                               << AN << "\n\n";
+                    };
+
+                std::vector<const CallSiteRecord *> AddedOnly;
+                std::map<std::string, std::vector<const CallSiteRecord *>>
+                    MatchedB, MatchedA;
+                for (const auto *AR : ARecs) {
+                  auto It = ByUSR.find(AR->CalleeUSR);
+                  if (It == ByUSR.end() || It->second.empty()) {
+                    AddedOnly.push_back(AR);
+                    continue;
+                  }
+                  MatchedB[AR->CalleeUSR].push_back(It->second.back());
+                  It->second.pop_back();
+                  MatchedA[AR->CalleeUSR].push_back(AR);
                 }
-                const CallSiteRecord *BR = It->getValue();
-                if (BR->CalleeSig == AR->CalleeSig)
+                for (const auto &[USR, As] : MatchedA)
+                  ReportSpecGroup(MatchedB[USR], As);
+
+                std::vector<const CallSiteRecord *> RemovedOnly;
+                for (auto &[USR, Rest] : ByUSR)
+                  for (const auto *BR : Rest)
+                    RemovedOnly.push_back(BR);
+
+                // Second pass over what the USRs left unmatched. A lambda or a
+                // local class carries its position inside its USR, so the two
+                // parses disagree about it whenever the rewrite shifted the
+                // line it sits on, even though it is the same entity.
+                if (!AddedOnly.empty() && !RemovedOnly.empty()) {
+                  std::map<std::string, std::vector<const CallSiteRecord *>>
+                      ByKey;
+                  for (const auto *BR : RemovedOnly)
+                    ByKey[BR->CalleeKey].push_back(BR);
+                  std::vector<const CallSiteRecord *> StillAdded;
+                  std::map<std::string, std::vector<const CallSiteRecord *>>
+                      KeyMatchedB, KeyMatchedA;
+                  for (const auto *AR : AddedOnly) {
+                    auto It = ByKey.find(AR->CalleeKey);
+                    if (It == ByKey.end() || It->second.empty()) {
+                      StillAdded.push_back(AR);
+                      continue;
+                    }
+                    KeyMatchedB[AR->CalleeKey].push_back(It->second.back());
+                    It->second.pop_back();
+                    KeyMatchedA[AR->CalleeKey].push_back(AR);
+                  }
+                  for (const auto &[Key, As] : KeyMatchedA)
+                    ReportSpecGroup(KeyMatchedB[Key], As);
+                  AddedOnly = std::move(StillAdded);
+                  RemovedOnly.clear();
+                  for (auto &[Key, Rest] : ByKey)
+                    for (const auto *BR : Rest)
+                      RemovedOnly.push_back(BR);
+                }
+
+                // Third pass: a switch between overloads keeps the callee's
+                // name, so leftovers that share a name and pair up uniquely
+                // are that switch. This separates several calls that merely
+                // sit on the same line from a correspondence that really is
+                // undetermined.
+                if (AddedOnly.size() > 1 || RemovedOnly.size() > 1) {
+                  std::map<std::string, std::vector<const CallSiteRecord *>>
+                      AddedByName, RemovedByName;
+                  for (const auto *AR : AddedOnly)
+                    AddedByName[AR->CalleeName].push_back(AR);
+                  for (const auto *BR : RemovedOnly)
+                    RemovedByName[BR->CalleeName].push_back(BR);
+                  std::vector<const CallSiteRecord *> RestAdded, RestRemoved;
+                  for (auto &[Name, Added] : AddedByName) {
+                    auto It = RemovedByName.find(Name);
+                    if (It != RemovedByName.end() && Added.size() == 1 &&
+                        It->second.size() == 1) {
+                      const CallSiteRecord *AR = Added.front();
+                      const CallSiteRecord *BR = It->second.front();
+                      ++OverloadChanges;
+                      CallsOut << "  OVERLOAD CHANGE in " << File << "\n";
+                      CallsOut << "    caller: " << AR->CallerName << " ("
+                               << AR->CallerLoc << ")\n";
+                      CallsOut << "    call at: " << AR->CallLoc << "\n";
+                      CallsOut << "    old callee: " << BR->CalleeName << " "
+                               << BR->CalleeSig << " @ " << BR->CalleeLoc
+                               << "\n";
+                      CallsOut << "    new callee: " << AR->CalleeName << " "
+                               << AR->CalleeSig << " @ " << AR->CalleeLoc
+                               << "\n\n";
+                      RemovedByName.erase(It);
+                      continue;
+                    }
+                    RestAdded.insert(RestAdded.end(), Added.begin(),
+                                     Added.end());
+                  }
+                  for (auto &[Name, Removed] : RemovedByName)
+                    RestRemoved.insert(RestRemoved.end(), Removed.begin(),
+                                       Removed.end());
+                  AddedOnly = std::move(RestAdded);
+                  RemovedOnly = std::move(RestRemoved);
+                }
+
+                if (AddedOnly.empty() && RemovedOnly.empty())
                   continue;
-                if (BR->keyWithoutNoexcept() == AR->keyWithoutNoexcept())
-                  continue;
-                if (BR->CalleeLoc != AR->CalleeLoc ||
-                    BR->keyWithoutNoexcept() != AR->keyWithoutNoexcept()) {
+
+                // One target replaced by one other target is the only shape
+                // that identifies which call changed into which. Anything
+                // else leaves the correspondence undetermined, so it is
+                // counted as ambiguous instead of guessed at.
+                if (AddedOnly.size() == 1 && RemovedOnly.size() == 1) {
+                  const CallSiteRecord *AR = AddedOnly.front();
+                  const CallSiteRecord *BR = RemovedOnly.front();
                   ++OverloadChanges;
                   CallsOut << "  OVERLOAD CHANGE in " << File << "\n";
                   CallsOut << "    caller: " << AR->CallerName << " ("
@@ -1110,15 +1449,155 @@ int main(int argc, const char **argv) {
                   CallsOut << "    old callee: " << BR->CalleeName << " "
                            << BR->CalleeSig << " @ " << BR->CalleeLoc << "\n";
                   CallsOut << "    new callee: " << AR->CalleeName << " "
-                           << AR->CalleeSig << " @ " << AR->CalleeLoc
-                           << "\n\n";
+                           << AR->CalleeSig << " @ " << AR->CalleeLoc << "\n\n";
+                  continue;
                 }
+                if (RemovedOnly.empty()) {
+                  for (const auto *AR : AddedOnly) {
+                    ++NewCallTargets;
+                    CallsOut << "  NEW TARGET in " << File << "\n";
+                    CallsOut << "    caller: " << AR->CallerName << " ("
+                             << AR->CallerLoc << ")\n";
+                    CallsOut << "    call at: " << AR->CallLoc << "\n";
+                    CallsOut << "    callee: " << AR->CalleeName << " "
+                             << AR->CalleeSig << "\n";
+                    CallsOut << "    defined at: " << AR->CalleeLoc << "\n\n";
+                  }
+                  continue;
+                }
+                if (AddedOnly.empty()) {
+                  for (const auto *BR : RemovedOnly)
+                    ReportRemoved(BR, File);
+                  continue;
+                }
+                ++AmbiguousSites;
+                CallsOut << "  AMBIGUOUS in " << File << "\n";
+                CallsOut << "    call at: " << AddedOnly.front()->CallLoc
+                         << "\n";
+                for (const auto *BR : RemovedOnly)
+                  CallsOut << "    only before: " << BR->CalleeName << " "
+                           << BR->CalleeSig << " @ " << BR->CalleeLoc << "\n";
+                for (const auto *AR : AddedOnly)
+                  CallsOut << "    only after: " << AR->CalleeName << " "
+                           << AR->CalleeSig << " @ " << AR->CalleeLoc << "\n";
+                CallsOut << "\n";
+              }
+
+              // A call the rewrite stops making leaves no bucket behind to be
+              // found from the "after" side, so the loop above cannot see it.
+              // Whole call paths disappear this way: choosing a different
+              // template specialization abandons every call the old one made,
+              // and counting only what appeared would present that as pure
+              // addition.
+              for (const auto &[Key, BRecs] : BeforeBuckets) {
+                if (AfterBuckets.count(Key))
+                  continue;
+                for (const auto *BR : BRecs)
+                  ReportRemoved(BR, File);
+              }
+
+              // Conditions the compiler folds to a constant. Both parses
+              // contain both branches of a plain `if`, so this decision leaves
+              // no trace among the call sites; only the value moved.
+              auto BranchesBy =
+                  [](const std::vector<ConstantBranchRecord> &Rs) {
+                    std::map<std::string,
+                             std::vector<const ConstantBranchRecord *>>
+                        M;
+                    for (const auto &R : Rs)
+                      M[R.branchKey()].push_back(&R);
+                    return M;
+                  };
+              auto BeforeBranches = BranchesBy(CallResults[I].BranchesBefore);
+              auto AfterBranches = BranchesBy(CallResults[I].BranchesAfter);
+              for (const auto &[Key, ARecs] : AfterBranches) {
+                auto BIt = BeforeBranches.find(Key);
+                if (BIt == BeforeBranches.end())
+                  continue;
+                // One key can hold several records when a condition is
+                // instantiated more than once. Only a bucket whose records
+                // agree within each parse says unambiguously that the value
+                // moved.
+                // How many of the bucket's records are true. A bucket holds one
+                // record per instantiation of the enclosing template, so a
+                // condition that reads a property of the template argument
+                // legitimately evaluates both ways within one bucket. What
+                // matters is whether the same mixture comes out of both
+                // parses, not whether the mixture is uniform.
+                auto TrueCount = [](const auto &Rs) {
+                  unsigned N = 0;
+                  for (const auto *R : Rs)
+                    N += R->Value ? 1 : 0;
+                  return N;
+                };
+                const auto &BRecsB = BIt->second;
+                if (BRecsB.size() == ARecs.size() &&
+                    TrueCount(BRecsB) == TrueCount(ARecs))
+                  continue;
+
+                auto Uniform = [](const auto &Rs, bool &V) {
+                  V = Rs.front()->Value;
+                  for (const auto *R : Rs)
+                    if (R->Value != V)
+                      return false;
+                  return true;
+                };
+                bool BeforeValue = false, AfterValue = false;
+                if (!Uniform(BRecsB, BeforeValue) ||
+                    !Uniform(ARecs, AfterValue)) {
+                  // Reported rather than dropped in silence: a condition whose
+                  // instantiations disagree may well be one that flipped for
+                  // some of them, and saying nothing would read as "nothing
+                  // changed here".
+                  ++AmbiguousBranches;
+                  const ConstantBranchRecord *AR = ARecs.front();
+                  CallsOut << "  BRANCH UNDETERMINED in " << File << "\n";
+                  CallsOut << "    in: " << AR->CallerName << "\n";
+                  CallsOut << "    "
+                           << (AR->IsConstexpr ? "if constexpr at: "
+                                               : "if at: ")
+                           << AR->BranchLoc << "\n";
+                  CallsOut << "    condition: " << AR->CondText << "\n";
+                  auto Values = [&](const auto &Rs) {
+                    std::string S;
+                    for (const auto *R : Rs)
+                      S += S.empty() ? "" : ",", S += R->Value ? "true"
+                                                              : "false";
+                    return S;
+                  };
+                  CallsOut << "    was: " << Values(BRecsB)
+                           << ", now: " << Values(ARecs) << "\n\n";
+                  continue;
+                }
+                if (BeforeValue == AfterValue)
+                  continue;
+                ++BranchFlips;
+                const ConstantBranchRecord *AR = ARecs.front();
+                CallsOut << "  BRANCH CONDITION FLIPPED in " << File << "\n";
+                CallsOut << "    in: " << AR->CallerName << "\n";
+                CallsOut << "    "
+                         << (AR->IsConstexpr ? "if constexpr at: " : "if at: ")
+                         << AR->BranchLoc << "\n";
+                CallsOut << "    condition: " << AR->CondText << "\n";
+                CallsOut << "    was: " << (BeforeValue ? "true" : "false")
+                         << ", now: " << (AfterValue ? "true" : "false")
+                         << "\n\n";
               }
             }
 
             sync_outs << "Call sites report: " << CallsPath << " ("
-                      << OverloadChanges << " overload changes, "
-                      << NewCallTargets << " new targets)\n";
+                      << SpecGains << " noexcept gained, " << SpecLosses
+                      << " noexcept lost, " << OverloadChanges
+                      << " overload changes, " << NewCallTargets
+                      << " new targets, " << RemovedTargets
+                      << " removed targets, " << BranchFlips
+                      << " folded branches flipped, "
+                      << AmbiguousBranches
+                      << " folded branches undetermined, " << AmbiguousSites
+                      << " ambiguous, " << BrokenTUs
+                      << " TUs skipped: rewrite broke the parse, "
+                      << UnparsableTUs << " TUs did not compile to begin "
+                      << "with)\n";
           }
         }
 
@@ -1176,15 +1655,40 @@ int main(int argc, const char **argv) {
             SumOut << "  In system headers: " << DeclsInSystemHeaders << "\n";
             SumOut << "  In user code: " << DeclsInUserCode << "\n\n";
             SumOut << "Call site changes: "
-                   << (OverloadChanges + NewCallTargets) << "\n";
+                   << (SpecGains + SpecLosses + OverloadChanges +
+                       NewCallTargets)
+                   << "\n";
+            SumOut << "  Callee gained noexcept: " << SpecGains << "\n";
+            SumOut << "  Callee lost noexcept: " << SpecLosses << "\n";
             SumOut << "  Different overload chosen: " << OverloadChanges
                    << "\n";
             SumOut << "  New call targets: " << NewCallTargets << "\n";
+            SumOut << "  Removed call targets: " << RemovedTargets << "\n";
+            SumOut << "  Ambiguous (unresolved correspondence): "
+                   << AmbiguousSites << "\n";
+            SumOut << "Folded branch conditions that flipped: " << BranchFlips
+                   << "\n";
+            SumOut << "  Undetermined (instantiations disagree): "
+                   << AmbiguousBranches << "\n";
+            SumOut << "TUs skipped (rewrite broke the parse): " << BrokenTUs
+                   << " of " << AffectedTUs.size() << "\n";
+            SumOut << "TUs that did not compile to begin with: "
+                   << UnparsableTUs << " of " << AffectedTUs.size() << "\n";
             sync_outs << "Summary: " << SummaryPath << "\n";
           }
         }
       }
     }
+  }
+
+  phase_timings.report(llvm::outs());
+  {
+    SmallString<128> TimingsPath(OutputDirPath);
+    llvm::sys::path::append(TimingsPath, "phase_timings.txt");
+    std::error_code TimingsEC;
+    raw_fd_ostream TimingsOut(TimingsPath, TimingsEC, llvm::sys::fs::OF_Text);
+    if (!TimingsEC)
+      phase_timings.report(TimingsOut);
   }
 
   return 0; // Indicate overall success

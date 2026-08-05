@@ -11,7 +11,11 @@
 // CHECK-FILES: apply_noexcept.cpp
 //
 // Check that noexcept was inserted on the right functions.
-// RUN: cat %t.output/applied/apply_noexcept.cpp | FileCheck %s --check-prefix=CHECK-APPLIED
+//
+// Stripped because the applier copies these CHECK comments into its output,
+// where they would satisfy their own patterns.
+// RUN: grep -v CHECK %t.output/applied/apply_noexcept.cpp \
+// RUN:     | FileCheck %s --check-prefix=CHECK-APPLIED
 //
 // Also verify the definite_results.txt to confirm which functions were detected.
 // RUN: cat %t.output/definite_results.txt | FileCheck %s --check-prefix=CHECK-DEFINITE

@@ -196,6 +196,31 @@ ASTBasedExceptionAnalyzer::analyzeFunction(const FunctionDecl *Func) {
     }
   }
 
+  // A compiler-provided special member has no body, but the standard says
+  // which operations it performs. Deriving it from the class keeps the call
+  // chain connected through it, so the members it operates on stay reachable.
+  if (isCompilerProvided(Func)) {
+    const auto *Method = cast<CXXMethodDecl>(Func);
+    LocalFunctionExceptionInfo Info{
+        Func, ExceptionState::NotThrowing, false,
+        Func->getExceptionSpecType(),  {},   {}};
+    analyzeImplicitSpecialMember(Method, Info);
+    FunctionCache_[Func] = Info;
+    if (USR) {
+      std::lock_guard<std::mutex> Lock(GEI_.USRToExceptionMapMutex);
+      GlobalFunctionExceptionInfo GlobalInfo;
+      GlobalInfo.Function = *USR;
+      GlobalInfo.State = Info.State;
+      GlobalInfo.ContainsUnknown = Info.ContainsUnknown;
+      GlobalInfo.ExceptionSpecType = Info.ExceptionSpecType;
+      for (const auto &ThrowEvent : Info.ThrowEvents)
+        GlobalInfo.ThrowEvents.push_back(fromLocal(ThrowEvent, Context_));
+      GEI_.USRToExceptionMap[*USR] = std::move(GlobalInfo);
+      Changed_ = true;
+    }
+    return Info;
+  }
+
   // Handle functions without a body (declarations only)
   if (!Func->hasBody()) {
     // For functions without a body, we need to check if they're marked as
@@ -261,7 +286,17 @@ ASTBasedExceptionAnalyzer::analyzeFunction(const FunctionDecl *Func) {
   ExceptionSpecificationType EST = Func->getExceptionSpecType();
   LocalFunctionExceptionInfo Info{
       Func, ExceptionState::NotThrowing, false, EST, {}, {}};
+
+  // A constructor runs its member-initializer list before its body, and a
+  // destructor destroys bases and members after its own body. Both are calls
+  // the source never spells out.
+  if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(Func))
+    analyzeCtorInitializers(Ctor, Info);
+
   analyzeStatement(Func->getBody(), Info);
+
+  if (const auto *Dtor = dyn_cast<CXXDestructorDecl>(Func))
+    analyzeImplicitSpecialMember(Dtor, Info);
 
   // Check if the function's exception specification is violated by our analysis
   if (EST == EST_NoexceptTrue || EST == EST_NoexceptFalse ||
@@ -364,6 +399,26 @@ void ASTBasedExceptionAnalyzer::analyzeStatement(
   if (const CXXConstructExpr *Construct = dyn_cast<CXXConstructExpr>(S)) {
     analyzeCXXConstructExpr(Construct, Info);
   }
+
+  // Leaving a scope destroys the objects declared in it, and a temporary is
+  // destroyed at the end of its full-expression. Neither destructor call is
+  // written down, so a destructor reachable only this way would otherwise be
+  // invisible.
+  if (const DeclStmt *DS = dyn_cast<DeclStmt>(S)) {
+    for (const Decl *D : DS->decls())
+      if (const auto *VD = dyn_cast<VarDecl>(D))
+        if (VD->hasLocalStorage())
+          analyzeImplicitDestruction(VD->getType(), Info);
+  }
+
+  if (const auto *Bind = dyn_cast<CXXBindTemporaryExpr>(S)) {
+    if (const CXXTemporary *Temp = Bind->getTemporary())
+      if (const CXXDestructorDecl *Dtor = Temp->getDestructor())
+        analyzeFunctionCall(Dtor, Info);
+  }
+
+  if (const auto *Del = dyn_cast<CXXDeleteExpr>(S))
+    analyzeImplicitDestruction(Del->getDestroyedType(), Info);
 
   // Recursively analyze child statements
   for (const Stmt *Child : S->children()) {
@@ -811,6 +866,128 @@ void ASTBasedExceptionAnalyzer::analyzeCXXConstructExpr(
 void ASTBasedExceptionAnalyzer::analyzeCallExpr(
     const CallExpr *Call, LocalFunctionExceptionInfo &Info) {
   analyzeFunctionCall(Call->getDirectCallee(), Info);
+}
+
+bool ASTBasedExceptionAnalyzer::isCompilerProvided(const FunctionDecl *Func) {
+  if (!Func || Func->hasBody())
+    return false;
+  const auto *Method = dyn_cast<CXXMethodDecl>(Func);
+  if (!Method)
+    return false;
+  if (!Method->isImplicit() && !Method->isDefaulted())
+    return false;
+  return Method->getParent() && Method->getParent()->hasDefinition();
+}
+
+namespace {
+
+/// Which special member a compiler-provided method is, so that the matching
+/// operation can be looked up on each base and member.
+enum class SpecialKind {
+  None,
+  DefaultCtor,
+  CopyCtor,
+  MoveCtor,
+  CopyAssign,
+  MoveAssign,
+  Dtor
+};
+
+SpecialKind specialKindOf(const CXXMethodDecl *Method) {
+  if (isa<CXXDestructorDecl>(Method))
+    return SpecialKind::Dtor;
+  if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(Method)) {
+    if (Ctor->isDefaultConstructor())
+      return SpecialKind::DefaultCtor;
+    if (Ctor->isCopyConstructor())
+      return SpecialKind::CopyCtor;
+    if (Ctor->isMoveConstructor())
+      return SpecialKind::MoveCtor;
+    return SpecialKind::None;
+  }
+  if (Method->isCopyAssignmentOperator())
+    return SpecialKind::CopyAssign;
+  if (Method->isMoveAssignmentOperator())
+    return SpecialKind::MoveAssign;
+  return SpecialKind::None;
+}
+
+/// The member of \p RD that performs \p Kind, or null when the class has no
+/// such member.
+const CXXMethodDecl *findSpecialMember(const CXXRecordDecl *RD,
+                                       SpecialKind Kind) {
+  if (!RD || !RD->hasDefinition())
+    return nullptr;
+  if (Kind == SpecialKind::Dtor)
+    return RD->getDestructor();
+  for (const CXXConstructorDecl *Ctor : RD->ctors()) {
+    if (Kind == SpecialKind::DefaultCtor && Ctor->isDefaultConstructor())
+      return Ctor;
+    if (Kind == SpecialKind::CopyCtor && Ctor->isCopyConstructor())
+      return Ctor;
+    if (Kind == SpecialKind::MoveCtor && Ctor->isMoveConstructor())
+      return Ctor;
+  }
+  for (const CXXMethodDecl *M : RD->methods()) {
+    if (Kind == SpecialKind::CopyAssign && M->isCopyAssignmentOperator())
+      return M;
+    if (Kind == SpecialKind::MoveAssign && M->isMoveAssignmentOperator())
+      return M;
+  }
+  return nullptr;
+}
+
+} // namespace
+
+const CXXRecordDecl *
+ASTBasedExceptionAnalyzer::recordOfElement(QualType T) const {
+  // Array extents are stripped so that an array member is treated as its
+  // elements, which is what the compiler-provided operations act on.
+  QualType U = T.getCanonicalType();
+  while (const ArrayType *AT = Context_.getAsArrayType(U))
+    U = AT->getElementType().getCanonicalType();
+  return U->getAsCXXRecordDecl();
+}
+
+void ASTBasedExceptionAnalyzer::analyzeImplicitSpecialMember(
+    const CXXMethodDecl *Method, LocalFunctionExceptionInfo &Info) {
+  const SpecialKind Kind = specialKindOf(Method);
+  if (Kind == SpecialKind::None)
+    return;
+  const CXXRecordDecl *RD = Method->getParent();
+  if (!RD || !RD->hasDefinition())
+    return;
+
+  for (const CXXBaseSpecifier &Base : RD->bases())
+    if (const CXXRecordDecl *BaseRD = recordOfElement(Base.getType()))
+      if (const CXXMethodDecl *Op = findSpecialMember(BaseRD, Kind))
+        analyzeFunctionCall(Op, Info);
+
+  for (const FieldDecl *Field : RD->fields()) {
+    // A default member initializer runs in place of default construction.
+    if (Kind == SpecialKind::DefaultCtor && Field->hasInClassInitializer()) {
+      if (const Expr *Init = Field->getInClassInitializer())
+        analyzeStatement(Init, Info);
+      continue;
+    }
+    if (const CXXRecordDecl *FieldRD = recordOfElement(Field->getType()))
+      if (const CXXMethodDecl *Op = findSpecialMember(FieldRD, Kind))
+        analyzeFunctionCall(Op, Info);
+  }
+}
+
+void ASTBasedExceptionAnalyzer::analyzeImplicitDestruction(
+    QualType T, LocalFunctionExceptionInfo &Info) {
+  if (const CXXRecordDecl *RD = recordOfElement(T))
+    if (const CXXDestructorDecl *Dtor = RD->getDestructor())
+      analyzeFunctionCall(Dtor, Info);
+}
+
+void ASTBasedExceptionAnalyzer::analyzeCtorInitializers(
+    const CXXConstructorDecl *Ctor, LocalFunctionExceptionInfo &Info) {
+  for (const CXXCtorInitializer *Init : Ctor->inits())
+    if (const Expr *E = Init->getInit())
+      analyzeStatement(E, Info);
 }
 
 static void collectCXXRecordDecls(

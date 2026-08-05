@@ -3,6 +3,15 @@
 // RUN: mkdir -p %t.output
 // RUN: %clang_exception_scan %t.json %t.output
 // RUN: cat %t.output/definite_results.txt | FileCheck %s
+//
+// definite_results.txt is an unordered list, so "this function is absent" has
+// to hold for the whole file. Checked with grep: CHECK-NOT and
+// --implicit-check-not only guard the region between surrounding directives,
+// which for a list is almost nothing.
+// RUN: not grep -F -e "c:@F@calls_unknown_function#" \
+// RUN:     -e "c:@F@uses_builtin_with_unknown#I#" \
+// RUN:     -e "c:@F@order_of_function_calls#I#" \
+// RUN:     %t.output/definite_results.txt
 
 #include "Inputs/stdexcept.h"
 
@@ -62,7 +71,7 @@ int function_with_unknown_implementation();
 // This function is unknown because it calls a function with an unknown
 // implementation.
 //
-// CHECK-NOT: c:@F@calls_unknown_function# defined in {{.*}}basic_function_marking.cpp
+// Must be absent from the results (see implicit-check-not above).
 void calls_unknown_function() { function_with_unknown_implementation(); }
 
 // This function is known to be non-throwing because it calls a builtin
@@ -76,7 +85,7 @@ int uses_builtin(int x) {
 // This function is unknown because it calls a function with an unknown
 // implementation.
 //
-// CHECK-NOT: c:@F@uses_builtin_with_unknown#I# defined in {{.*}}basic_function_marking.cpp
+// Must be absent from the results (see implicit-check-not above).
 int uses_builtin_with_unknown(int x) {
   int y = __builtin_bswap32(x);
   function_with_unknown_implementation();
@@ -85,7 +94,7 @@ int uses_builtin_with_unknown(int x) {
 
 // Check that the order of different kinds of function calls is not important.
 //
-// CHECK-NOT: c:@F@order_of_function_calls#I# defined in {{.*}}basic_function_marking.cpp
+// Must be absent from the results (see implicit-check-not above).
 int order_of_function_calls() {
   int a = function_with_unknown_implementation();
   return __builtin_bswap32(a);

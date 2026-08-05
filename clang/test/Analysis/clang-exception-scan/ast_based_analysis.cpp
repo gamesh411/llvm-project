@@ -3,6 +3,19 @@
 // RUN: mkdir -p %t.output
 // RUN: %clang_exception_scan %t.json %t.output
 // RUN: cat %t.output/definite_results.txt | FileCheck %s
+//
+// definite_results.txt is an unordered list, so "this function is absent" has
+// to hold for the whole file. Checked with grep: CHECK-NOT and
+// --implicit-check-not only guard the region between surrounding directives,
+// which for a list is almost nothing.
+// RUN: not grep -F \
+// RUN:     -e "c:@F@calls_unknown_function#" \
+// RUN:     -e "c:@F@uses_builtin_with_unknown#I#" \
+// RUN:     -e "c:@F@order_of_function_calls#I#" \
+// RUN:     -e "c:@F@conditional_throw#I#" \
+// RUN:     -e "c:@F@rethrow_in_catch#" \
+// RUN:     -e "c:@F@rethrow_different#" \
+// RUN:     %t.output/definite_results.txt
 
 #include "Inputs/stdexcept.h"
 
@@ -71,7 +84,7 @@ void catches_wrong_exception() {
 int function_with_unknown_implementation();
 
 // Function that calls an unknown function
-// CHECK-NOT: c:@F@calls_unknown_function# defined in {{.*}}ast_based_analysis.cpp
+// Must be absent from the results (see implicit-check-not above).
 void calls_unknown_function() { function_with_unknown_implementation(); }
 
 // Function that uses a builtin function
@@ -81,7 +94,7 @@ int uses_builtin(int x) {
 }
 
 // Function that uses a builtin but also calls an unknown function
-// CHECK-NOT: c:@F@uses_builtin_with_unknown#I# defined in {{.*}}ast_based_analysis.cpp
+// Must be absent from the results (see implicit-check-not above).
 int uses_builtin_with_unknown(int x) {
   int y = __builtin_bswap32(x);
   function_with_unknown_implementation();
@@ -89,7 +102,7 @@ int uses_builtin_with_unknown(int x) {
 }
 
 // Function that calls functions in different orders
-// CHECK-NOT: c:@F@order_of_function_calls#I# defined in {{.*}}ast_based_analysis.cpp
+// Must be absent from the results (see implicit-check-not above).
 int order_of_function_calls() {
   int a = function_with_unknown_implementation();
   int b = __builtin_bswap32(a);
@@ -141,7 +154,7 @@ void nested_try_catch_with_different_rethrow() {
 }
 
 // Function with conditional throw
-// CHECK-NOT: c:@F@conditional_throw#I# defined in {{.*}}ast_based_analysis.cpp
+// Must be absent from the results (see implicit-check-not above).
 void conditional_throw(int x) {
   if (x > 0) {
     throw std::runtime_error("positive");
@@ -161,7 +174,7 @@ void conditional_throw_always_caught(int x) {
 }
 
 // Function with rethrow in a catch block
-// CHECK-NOT: c:@F@rethrow_in_catch# defined in {{.*}}ast_based_analysis.cpp
+// Must be absent from the results (see implicit-check-not above).
 void rethrow_in_catch() {
   try {
     throw_runtime_error();
@@ -171,7 +184,7 @@ void rethrow_in_catch() {
 }
 
 // Function with rethrow of a different exception
-// CHECK-NOT: c:@F@rethrow_different# defined in {{.*}}ast_based_analysis.cpp
+// Must be absent from the results (see implicit-check-not above).
 void rethrow_different() {
   try {
     throw_runtime_error();

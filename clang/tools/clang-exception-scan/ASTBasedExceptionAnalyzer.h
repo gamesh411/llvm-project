@@ -113,6 +113,38 @@ private:
   /// Analyze a function call
   void analyzeCallExpr(const CallExpr *Call, LocalFunctionExceptionInfo &Info);
 
+  /// Analyze the calls a constructor's member-initializer list performs.
+  ///
+  /// These are ordinary calls that happen to sit outside the body, and the
+  /// list also holds the initializers the compiler supplies for members the
+  /// author did not mention. Skipping it loses every constructor whose only
+  /// caller initializes a member.
+  void analyzeCtorInitializers(const CXXConstructorDecl *Ctor,
+                               LocalFunctionExceptionInfo &Info);
+
+  /// Analyze the operations a special member performs on bases and members.
+  ///
+  /// An implicitly declared or defaulted special member has no body, but the
+  /// standard defines exactly which operations it performs: the corresponding
+  /// operation on each base and each non-static data member. Those belong to
+  /// the call chain even though no call appears in the source, and a function
+  /// reachable only through them is invisible without this.
+  void analyzeImplicitSpecialMember(const CXXMethodDecl *Method,
+                                    LocalFunctionExceptionInfo &Info);
+
+  /// Analyze the destructor calls that destroying an object of type \p T
+  /// performs, including the ones the compiler supplies for bases and
+  /// members.
+  void analyzeImplicitDestruction(QualType T, LocalFunctionExceptionInfo &Info);
+
+  /// True if the function has no body of its own but the standard defines
+  /// what it does, so its behaviour follows from its class.
+  static bool isCompilerProvided(const FunctionDecl *Func);
+
+  /// The class an object of type \p T is built from, looking through array
+  /// extents.
+  const CXXRecordDecl *recordOfElement(QualType T) const;
+
   /// Check if a type can catch another type
   bool canCatchType(QualType CaughtType, QualType ThrownType) const;
 
