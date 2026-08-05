@@ -67,6 +67,13 @@ public:
   /// Configure the analyzer to ignore std::bad_alloc exceptions
   void ignoreBadAlloc(bool Value) { IgnoreBadAlloc_ = Value; }
 
+  /// Assume every implementation of a virtual function is in this project.
+  ///
+  /// True is only defensible when the compilation database covers a whole
+  /// program. For a library it is false: somebody outside the project derives
+  /// from the public classes, and their overrides are linked in later.
+  void closedWorld(bool Value) { ClosedWorld_ = Value; }
+
   /// Configure the analyzer to ignore specific exception types
   void ignoreExceptions(const std::vector<std::string> &Types) {
     IgnoredExceptions_ = Types;
@@ -112,6 +119,19 @@ private:
 
   /// Analyze a function call
   void analyzeCallExpr(const CallExpr *Call, LocalFunctionExceptionInfo &Info);
+
+  /// The method a call dispatches on at run time, or null when the target is
+  /// fixed at compile time and an ordinary call analysis is exact.
+  const CXXMethodDecl *dispatchedVirtualTarget(const CallExpr *Call) const;
+
+  /// Analyze a call whose target is chosen at run time, under whichever world
+  /// assumption is in force.
+  void analyzeVirtualCall(const CXXMethodDecl *Method,
+                          LocalFunctionExceptionInfo &Info);
+
+  /// Every method that transitively overrides \p USR.
+  llvm::SmallVector<OwningStringTy, 4>
+  overridersOf(llvm::StringRef USR) const;
 
   /// Analyze the calls a constructor's member-initializer list performs.
   ///
@@ -167,6 +187,7 @@ private:
   ASTContext &Context_; ///< AST context
   GlobalExceptionInfo &GEI_;
   bool IgnoreBadAlloc_; ///< Whether to ignore std::bad_alloc
+  bool ClosedWorld_ = false; ///< See closedWorld()
   std::vector<std::string> IgnoredExceptions_; ///< Exception types to ignore
   llvm::DenseMap<const FunctionDecl *, LocalFunctionExceptionInfo>
       FunctionCache_;

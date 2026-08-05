@@ -84,26 +84,75 @@ static cl::opt<bool> IncludeSystemHeaders(
     cl::desc("Also apply noexcept to functions in system headers "
              "(only meaningful with --ast-diff)"));
 // MainAnalysis is the largest phase, 56% of the run on Open3D, and running it
-// in parallel is the obvious speedup. It is wrong today, so this is opt-in and
-// exists to measure and to fix, not to use.
+// over all files at once is worth about 2x on the whole run. It still cannot
+// be the default, and the reason is worth stating precisely because the
+// obvious fixes have been tried and measured.
 //
-// The phase walks the translation units in dependency order, and that order is
-// load-bearing rather than merely a way to converge faster. analyzeFunction
-// consults the global exception map before it checks whether the translation
-// unit in hand actually holds the function's body, so the first translation
-// unit to touch a function writes the entry that stands. A unit that only has
-// a declaration records it as throwing, and the unit that owns the definition
-// then reads that back out of the cache and never looks at the body. Walking
-// dependencies first is what keeps that from happening.
+// The analysis reads a function's conclusion out of the global map and never
+// re-derives it, so whichever translation unit reaches a function first
+// decides the answer for every other. Three things follow.
 //
-// Measured on ctu_exception_spec.cpp with one binary: sequentially
-// safe_function is settled from the other translation unit, in parallel it is
-// not, and the fixed point reports convergence either way.
-static cl::opt<bool> ParallelMainAnalysis(
-    "parallel-main-analysis", cl::init(false),
-    cl::desc("Run the main analysis in parallel. Known to lose cross "
-             "translation unit results, see the comment at its use. For "
-             "measuring the headroom, not for real runs."));
+// The worst case was a unit holding only a declaration deciding for the unit
+// holding the body. That one is fixed, by GlobalFunctionExceptionInfo::
+// FromDeclarationOnly, and it was not a parallelism problem at all: it was
+// costing results in the ordered walk too, because the order is not what it
+// looks like. See the topological sort below.
+//
+// What remains is a caller reaching a callee before the callee has been
+// settled, and freezing the weaker conclusion. Re-deriving provisional entries
+// until they stop moving was tried and does not converge: a function inside a
+// recursive cycle concludes differently depending on where the walk entered
+// the cycle, so entries oscillate forever. spdlog ran past 600 iterations of a
+// fixed point that normally closes after two.
+//
+// Restricting parallelism to dependency levels was also tried, on the theory
+// that it keeps callees ahead of callers. It does nothing: the dependency
+// graph is near-complete, because every unit including a header defines the
+// same inline and template functions, so taskflow's 74 units come out as 74
+// levels of one. It was measured slower than the plain sequential walk and the
+// code was removed.
+//
+// The residual disagreement is small - on spdlog, 1033 candidates unordered
+// against 1030 ordered, differing in both directions - but neither order has a
+// claim to being right, so the cheaper one is not obviously safe to adopt.
+// What a call through a base reference can reach.
+//
+// The default is the open world: an implementation that is not in this
+// compilation database may be linked in later, so the set of overriders is not
+// knowable and a dispatched call is Unknown. That is the honest assumption for
+// a library, and all but one of the evaluated projects is a library - somebody
+// else's code derives from spdlog's sink and duckdb's public classes, and the
+// tool has never seen it.
+//
+// Closed world says the project holds every implementation that can run, so a
+// dispatched call throws exactly when some overrider in the project does. Only
+// defensible when the compilation database covers a whole program, which among
+// the evaluated projects means mysql-server and nothing else.
+//
+// Neither reproduces what the tool did before this flag existed, which was to
+// analyse the statically named method and ignore overriders entirely. That is
+// unsound under both assumptions: it annotates a caller as noexcept on the
+// strength of a base implementation that may never run.
+//
+// Calls whose target is fixed at compile time - qualified calls, final classes
+// and methods, and calls on objects of known dynamic type - are resolved
+// exactly under both, and are the majority of virtual calls in practice.
+static cl::opt<bool> ClosedWorld(
+    "closed-world", cl::init(false),
+    cl::desc("Assume the project contains every implementation of every "
+             "virtual function, so a call through a base resolves to the "
+             "overriders present here. Only sound for a whole program "
+             "(default: off, treat dispatched calls as unknown)"));
+static cl::opt<bool> ASTTextDump(
+    "ast-text-dump", cl::init(false),
+    cl::desc("Write ast_diff.txt and ast_diff_decls.txt. Diagnostic only, and "
+             "it re-parses both versions of every affected translation unit: "
+             "17% of all parsing on Open3D (default: off)"));
+static cl::opt<bool> UnorderedMainAnalysis(
+    "unordered-main-analysis", cl::init(false),
+    cl::desc("Run the main analysis over all files at once, ignoring "
+             "dependency order. About 2x faster and known to disagree with "
+             "the ordered walk; for measuring what the ordering costs."));
 
 // AST diff filter flags — all on by default, use --no-X to disable.
 static cl::opt<bool> FilterAddresses(
@@ -170,6 +219,7 @@ public:
       void HandleTranslationUnit(ASTContext &Context) override {
         // In the main analysis run, use the AST-based analyzer
         ASTBasedExceptionAnalyzer ExceptionAnalyzer(Context, GCG_);
+        ExceptionAnalyzer.closedWorld(ClosedWorld);
         FunctionSeeder(ExceptionAnalyzer)
             .TraverseDecl(Context.getTranslationUnitDecl());
         if (ExceptionAnalyzer.hasChanged()) {
@@ -717,6 +767,16 @@ int main(int argc, const char **argv) {
 
   // --- Topological Sort ---
   // Order SourcePaths topologically based on the results of the pre-analysis
+  //
+  // This order carries far less than its name suggests, and the main analysis
+  // must not be written as though it guarantees callees before callers. A unit
+  // depends on another when it calls a function defined there, and every unit
+  // that includes a header defines that header's inline and template functions,
+  // so in real C++ nearly every unit depends on nearly every other. The graph
+  // comes out near-complete and cyclic, and this is then an arbitrary
+  // linearisation of it: taskflow's 74 units have 74 distinct depths, one
+  // apiece. Anything that has to be true of the analysis has to be made true
+  // by the analysis.
   SortedSourcePaths =
       reverseTopologicalSortBasedOnTUDependencies(SourcePaths,
                                                   GEI.TUDependencies);
@@ -751,15 +811,7 @@ int main(int argc, const char **argv) {
   // Thread safety is not what keeps it sequential. Every write it makes to
   // GlobalExceptionInfo already goes through that member's mutex, which is how
   // CallGraphGenerator runs in parallel over the same state. Neither is it the
-  // work list: the change flag is cleared once per iteration and never between
-  // files, so the attribution a sequential pass gets is already only "every
-  // file from the first change onward".
-  //
-  // What keeps it sequential is that SortedSourcePaths is in dependency order
-  // and analyzeFunction depends on that order for its answers. See the comment
-  // on ParallelMainAnalysis: a translation unit holding only a declaration
-  // poisons the global entry for one holding the definition. Fix that and this
-  // phase can be parallelised, which is the single biggest speedup available.
+  // work list. What it is is described on UnorderedMainAnalysis above.
   std::atomic<bool> ExceptionAnalyzerChanged{false};
   auto ExceptionAnalyzerFactory =
       std::make_unique<ExceptionAnalyzerActionFactory>(
@@ -771,7 +823,7 @@ int main(int argc, const char **argv) {
       // Each runner is wrapped before the choice is made: the two differ in
       // the constness of their reference parameters, so a conditional over the
       // raw function pointers has no common type.
-      ParallelMainAnalysis
+      UnorderedMainAnalysis
           ? AnalysisPhaseRunner(runAnalysisPhaseParallel)
           : AnalysisPhaseRunner(runAnalysisPhaseSequential));
   if (!ExceptionAnalyzerSuccess) {

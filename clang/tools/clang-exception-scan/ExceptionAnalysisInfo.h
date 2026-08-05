@@ -105,6 +105,19 @@ struct LocalFunctionExceptionInfo {
   llvm::SmallVector<OwningStringTy, 4>
       NoexceptDependencies; ///< Function names this noexcept depends on
   bool NothrowRestsOnIgnored = false; ///< See the comment above this struct
+
+  /// True when a bare `throw;` was seen, which rethrows whatever the enclosing
+  /// handler caught rather than naming a type of its own.
+  ///
+  /// Only the handler knows what that is, so the rethrow cannot record it and
+  /// analyzeTryCatch has to supply it. The walk from the throw up to its catch
+  /// that was written to do this has never run: it goes through getParentStmt,
+  /// which reads ParentMap_, which nothing ever fills.
+  ///
+  /// Local only. It says something about a statement inside one function, not
+  /// about the function's effect on its callers, so it has no counterpart in
+  /// the global map.
+  bool HasBareRethrow = false;
 };
 
 struct GlobalFunctionExceptionInfo {
@@ -118,7 +131,58 @@ struct GlobalFunctionExceptionInfo {
   llvm::SmallVector<OwningStringTy, 4>
       NoexceptDependencies; ///< Function names this noexcept depends on
   bool NothrowRestsOnIgnored = false; ///< See LocalFunctionExceptionInfo
+
+  /// True when this entry was concluded from a declaration with no body.
+  ///
+  /// Such a conclusion is a guess made from the exception specification alone,
+  /// and for the usual unspecified declaration the guess is Throwing. A
+  /// translation unit that holds the definition knows better, so it must be
+  /// free to re-derive the entry from the body rather than read this back out
+  /// of the map. Without the distinction the answer belongs to whichever
+  /// translation unit reached the function first, which made the whole
+  /// analysis depend on being walked in dependency order.
+  bool FromDeclarationOnly = false;
 };
+
+/// Compares what consumers of the map actually read.
+///
+/// FromDeclarationOnly is deliberately left out. It records where an entry came
+/// from, not what it says, so a change confined to it must not re-queue
+/// dependents that would draw the same conclusion again.
+inline bool sameConclusion(const GlobalFunctionExceptionInfo &A,
+                           const GlobalFunctionExceptionInfo &B) {
+  auto SameConditions = [](const llvm::SmallVector<GlobalExceptionCondition, 4>
+                               &X,
+                           const llvm::SmallVector<GlobalExceptionCondition, 4>
+                               &Y) {
+    if (X.size() != Y.size())
+      return false;
+    for (size_t I = 0; I != X.size(); ++I)
+      if (X[I].ConditionStr != Y[I].ConditionStr || X[I].File != Y[I].File ||
+          X[I].SourceRange != Y[I].SourceRange)
+        return false;
+    return true;
+  };
+
+  if (A.State != B.State || A.ContainsUnknown != B.ContainsUnknown ||
+      A.ExceptionSpecType != B.ExceptionSpecType ||
+      A.NothrowRestsOnIgnored != B.NothrowRestsOnIgnored ||
+      A.ThrowEvents.size() != B.ThrowEvents.size() ||
+      A.NoexceptDependencies.size() != B.NoexceptDependencies.size())
+    return false;
+
+  for (size_t I = 0; I != A.ThrowEvents.size(); ++I)
+    if (A.ThrowEvents[I].SerializedCanonicalType !=
+            B.ThrowEvents[I].SerializedCanonicalType ||
+        !SameConditions(A.ThrowEvents[I].Conditions, B.ThrowEvents[I].Conditions))
+      return false;
+
+  for (size_t I = 0; I != A.NoexceptDependencies.size(); ++I)
+    if (A.NoexceptDependencies[I] != B.NoexceptDependencies[I])
+      return false;
+
+  return true;
+}
 
 } // namespace exception_scan
 } // namespace clang

@@ -122,7 +122,36 @@ public:
         processFunctionDefinition(FD, Info);
       }
     }
+    recordOverriding(FD);
     return true;
+  }
+
+  /// Record which method this one overrides, so a call through a base can be
+  /// resolved against the classes that actually implement it.
+  ///
+  /// Declarations count, not only definitions: the override relation is
+  /// declared in the class body, so a translation unit that includes the header
+  /// knows the hierarchy even without the out-of-line body. Missing an edge
+  /// here silently narrows the set a virtual call resolves to, which shows up
+  /// as a function looking safer than it is.
+  void recordOverriding(const FunctionDecl *FD) {
+    const auto *Method = dyn_cast_or_null<CXXMethodDecl>(FD);
+    if (!Method || Method->size_overridden_methods() == 0)
+      return;
+
+    std::optional<std::string> OverriderUSR =
+        cross_tu::CrossTranslationUnitContext::getLookupName(Method);
+    if (!OverriderUSR)
+      return;
+
+    for (const CXXMethodDecl *Overridden : Method->overridden_methods()) {
+      std::optional<std::string> OverriddenUSR =
+          cross_tu::CrossTranslationUnitContext::getLookupName(Overridden);
+      if (!OverriddenUSR)
+        continue;
+      std::lock_guard<std::mutex> Lock(GCG_.OverriddenToOverridersMutex);
+      GCG_.OverriddenToOverriders[*OverriddenUSR].insert(*OverriderUSR);
+    }
   }
 
   bool VisitLambdaExpr(const LambdaExpr *LE) {

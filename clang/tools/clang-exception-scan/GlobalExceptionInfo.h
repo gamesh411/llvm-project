@@ -127,6 +127,15 @@ struct GlobalExceptionInfo {
       TUToUSRMap;                     ///< Map from TU to list of USRs
   mutable std::mutex TUToUSRMapMutex; ///< Mutex for TU to USR map
 
+  /// Map from a virtual method to the methods that directly override it.
+  ///
+  /// One step only; the transitive closure is walked where it is used. This is
+  /// the class hierarchy, gathered a translation unit at a time, and it is what
+  /// a call through a base reference has to be resolved against once the
+  /// project is taken to hold every implementation that can run.
+  llvm::StringMap<llvm::StringSet<>> OverriddenToOverriders;
+  mutable std::mutex OverriddenToOverridersMutex;
+
   // NoexceptDependeeInfo is too big for SmallVector, the instantiation
   // of the SmallVector template asserts that sizeof(T) <= 256. We could force
   // by providing the number or explicit elements.

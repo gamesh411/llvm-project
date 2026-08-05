@@ -37,6 +37,32 @@ void buildParentMapImpl(const Stmt *S,
     }
   }
 }
+
+/// True when the cached entry is a guess made from a declaration and this
+/// translation unit holds the body that settles it.
+///
+/// Reading such an entry back is what let a unit that saw only the declaration
+/// decide the answer for the unit that owns the definition, so that the first
+/// unit to touch a function wrote the entry that stood.
+bool supersededByBody(const GlobalFunctionExceptionInfo &Cached,
+                      const FunctionDecl *Func) {
+  return Cached.FromDeclarationOnly && Func && Func->hasBody();
+}
+
+/// Stores the entry, reporting whether the conclusion moved rather than merely
+/// being written again. The caller must hold USRToExceptionMapMutex.
+///
+/// Two units reaching the same conclusion about a shared header used to count
+/// as a change apiece and re-queue every dependent of both, which is work the
+/// next iteration can only repeat.
+bool storeIfConclusionMoved(GlobalExceptionInfo &GEI, llvm::StringRef USR,
+                            GlobalFunctionExceptionInfo &&New) {
+  auto It = GEI.USRToExceptionMap.find(USR);
+  bool Moved =
+      It == GEI.USRToExceptionMap.end() || !sameConclusion(It->second, New);
+  GEI.USRToExceptionMap[USR] = std::move(New);
+  return Moved;
+}
 } // namespace
 
 llvm::DenseMap<const Stmt *, const Stmt *>
@@ -173,7 +199,8 @@ ASTBasedExceptionAnalyzer::analyzeFunction(const FunctionDecl *Func) {
     // Check if we have exception info for this USR in the global cache
     std::lock_guard<std::mutex> Lock(GEI_.USRToExceptionMapMutex);
     auto GlobalIt = GEI_.USRToExceptionMap.find(*USR);
-    if (GlobalIt != GEI_.USRToExceptionMap.end()) {
+    if (GlobalIt != GEI_.USRToExceptionMap.end() &&
+        !supersededByBody(GlobalIt->second, Func)) {
       // Convert the global exception info to our local format
       LocalFunctionExceptionInfo LocalInfo;
       LocalInfo.Function = Func;
@@ -217,8 +244,8 @@ ASTBasedExceptionAnalyzer::analyzeFunction(const FunctionDecl *Func) {
       GlobalInfo.NothrowRestsOnIgnored = Info.NothrowRestsOnIgnored;
       for (const auto &ThrowEvent : Info.ThrowEvents)
         GlobalInfo.ThrowEvents.push_back(fromLocal(ThrowEvent, Context_));
-      GEI_.USRToExceptionMap[*USR] = std::move(GlobalInfo);
-      Changed_ = true;
+      if (storeIfConclusionMoved(GEI_, *USR, std::move(GlobalInfo)))
+        Changed_ = true;
     }
     return Info;
   }
@@ -246,17 +273,26 @@ ASTBasedExceptionAnalyzer::analyzeFunction(const FunctionDecl *Func) {
     // If we have a USR, cache in the global map as well
     if (USR) {
       std::lock_guard<std::mutex> Lock(GEI_.USRToExceptionMapMutex);
-      GlobalFunctionExceptionInfo GlobalInfo;
-      GlobalInfo.Function = *USR;
-      GlobalInfo.State = Info.State;
-      GlobalInfo.ContainsUnknown = Info.ContainsUnknown;
-      GlobalInfo.ExceptionSpecType = Info.ExceptionSpecType;
-      GlobalInfo.NothrowRestsOnIgnored = Info.NothrowRestsOnIgnored;
-      for (const auto &ThrowEvent : Info.ThrowEvents) {
-        GlobalInfo.ThrowEvents.push_back(fromLocal(ThrowEvent, Context_));
+      // A guess made from a declaration must never displace what the unit
+      // holding the definition concluded from the body. The read above cannot
+      // prevent this on its own: two units racing on a USR neither has settled
+      // yet both miss the map, and then only the write order decides.
+      auto Existing = GEI_.USRToExceptionMap.find(*USR);
+      if (Existing == GEI_.USRToExceptionMap.end() ||
+          Existing->second.FromDeclarationOnly) {
+        GlobalFunctionExceptionInfo GlobalInfo;
+        GlobalInfo.Function = *USR;
+        GlobalInfo.State = Info.State;
+        GlobalInfo.ContainsUnknown = Info.ContainsUnknown;
+        GlobalInfo.ExceptionSpecType = Info.ExceptionSpecType;
+        GlobalInfo.NothrowRestsOnIgnored = Info.NothrowRestsOnIgnored;
+        GlobalInfo.FromDeclarationOnly = true;
+        for (const auto &ThrowEvent : Info.ThrowEvents) {
+          GlobalInfo.ThrowEvents.push_back(fromLocal(ThrowEvent, Context_));
+        }
+        if (storeIfConclusionMoved(GEI_, *USR, std::move(GlobalInfo)))
+          Changed_ = true;
       }
-      GEI_.USRToExceptionMap[*USR] = std::move(GlobalInfo);
-      Changed_ = true;
     }
 
     return Info;
@@ -330,8 +366,8 @@ ASTBasedExceptionAnalyzer::analyzeFunction(const FunctionDecl *Func) {
     for (const auto &Dep : Info.NoexceptDependencies) {
       GlobalInfo.NoexceptDependencies.push_back(Dep);
     }
-    GEI_.USRToExceptionMap[*USR] = std::move(GlobalInfo);
-    Changed_ = true;
+    if (storeIfConclusionMoved(GEI_, *USR, std::move(GlobalInfo)))
+      Changed_ = true;
   }
 
   // Restore the previous try block cache
@@ -366,29 +402,17 @@ void ASTBasedExceptionAnalyzer::analyzeStatement(
   // Handle throw expressions
   if (const CXXThrowExpr *Throw = dyn_cast<CXXThrowExpr>(S)) {
     if (!Throw->getSubExpr()) {
-      // This is a rethrow
+      // A bare `throw;` rethrows what the enclosing handler caught, and only
+      // the handler knows what that is. Record that it happened and leave
+      // naming the type to analyzeTryCatch, which has the CXXCatchStmt.
+      //
+      // What stood here was a walk up the parent chain to find that handler.
+      // It could never find anything: getParentStmt reads ParentMap_, and
+      // updateParentMap, the only thing that fills it, is never called. So the
+      // rethrow was marked as throwing but never carried a type, which is how
+      // a typed handler came to look like it swallowed everything.
       Info.State = ExceptionState::Throwing;
-
-      // Find the enclosing catch block
-      const Stmt *Current = Throw;
-      while (Current) {
-        const Stmt *Parent = getParentStmt(Current);
-        if (const CXXCatchStmt *Catch =
-                dyn_cast_or_null<CXXCatchStmt>(Parent)) {
-          // Found the enclosing catch block
-          const Stmt *TryParent = getParentStmt(Catch);
-          if (const CXXTryStmt *Try = dyn_cast_or_null<CXXTryStmt>(TryParent)) {
-            // Found the try block
-            auto TryIt = TryBlockCache_.find(Try);
-            if (TryIt != TryBlockCache_.end()) {
-              // Use the original exceptions for the rethrow
-              Info.ThrowEvents = TryIt->second.ThrowEvents;
-            }
-          }
-          break;
-        }
-        Current = Parent;
-      }
+      Info.HasBareRethrow = true;
     } else {
       analyzeThrowExpr(Throw, Info);
     }
@@ -463,8 +487,28 @@ void ASTBasedExceptionAnalyzer::analyzeTryCatch(
 
   // If the try block throws, check if all exceptions are caught
   bool AllCaught = false;
-  bool AnyRethrows = false;
   llvm::SmallVector<LocalThrowInfo, 2> UncaughtExceptions = TryInfo.ThrowEvents;
+
+  // What the handlers themselves throw, which escapes the try statement just
+  // as an uncaught exception does. Accumulated rather than assigned: each
+  // handler adds to it, and one handler's rethrow must not erase another's.
+  //
+  // Whether anything escapes is tracked separately from what escapes, because
+  // a rethrow of an exception nobody could name produces no event and still
+  // throws. Deriving the state from the event list gets `catch (...) { throw; }`
+  // exactly backwards.
+  llvm::SmallVector<LocalThrowInfo, 2> ThrownByHandlers;
+  bool AnyHandlerThrows = false;
+
+  // The try block throws but names nothing, so the types are unknown rather
+  // than absent. This is the ordinary case whenever the block calls a function
+  // whose body is not in the project, which is most of the standard library.
+  //
+  // Reading an empty event list as "nothing left to catch" is what made a
+  // typed handler look like it swallowed everything, and it is why a function
+  // whose handler plainly rethrows was offered as a noexcept candidate. Only a
+  // catch-all can be trusted to stop an exception nobody has named.
+  bool UnnamedEscape = TryInfo.ThrowEvents.empty();
 
   // Check each catch block
   for (unsigned I = 0; I < Try->getNumHandlers(); ++I) {
@@ -479,77 +523,75 @@ void ASTBasedExceptionAnalyzer::analyzeTryCatch(
     // If we have a catch-all handler
     if (!Handler->getExceptionDecl()) {
       AllCaught = true;
+      UnnamedEscape = false;
 
       if (HandlerInfo.State == ExceptionState::Throwing) {
-        AnyRethrows = true;
-        // Add any new throw events from the handler
-        if (HandlerInfo.ThrowEvents.empty()) {
-          // Use the original exceptions for rethrow
-          TryInfo.ThrowEvents = UncaughtExceptions;
-        } else {
-          TryInfo.ThrowEvents = HandlerInfo.ThrowEvents;
-        }
-      } else {
-        // Handler doesn't throw, clear all throw events
-        TryInfo.ThrowEvents.clear();
+        AnyHandlerThrows = true;
+        llvm::append_range(ThrownByHandlers, HandlerInfo.ThrowEvents);
+        // `throw;` here resends everything that reached this handler.
+        if (HandlerInfo.HasBareRethrow)
+          llvm::append_range(ThrownByHandlers, UncaughtExceptions);
       }
+
+      UncaughtExceptions.clear();
       break;
     }
 
     // Check if this handler catches any of the uncaught exceptions
     QualType CaughtType = Handler->getCaughtType();
     llvm::SmallVector<LocalThrowInfo, 2> StillUncaught;
+    bool CaughtSomething = false;
 
     for (auto &ThrowEvent : UncaughtExceptions) {
       if (!ThrowEvent.Type) {
-        if (canCatchGlobalType(CaughtType,
-                               ThrowEvent.SerializedCanonicalType)) {
-          // TODO: log that we could not get the effective type of the throw
-          // event, and this case we err on the side caution, and assume that
-          // the exception is not caught
-          StillUncaught.push_back(ThrowEvent);
-          continue;
-        }
+        // Only the spelling of the type survived, so a match cannot be
+        // confirmed. Treat it as escaping: a wrong "caught" here promotes a
+        // throwing function to a candidate, which is the error that matters.
+        //
+        // The branch this replaces kept such an event only when the handler
+        // *could* catch it, and dropped it silently otherwise, so the one case
+        // it was sure about was the one it discarded.
+        StillUncaught.push_back(ThrowEvent);
+        continue;
       }
 
-      if (ThrowEvent.Type) {
-        if (canCatchLocalType(CaughtType, ThrowEvent.Type.value())) {
-          if (HandlerInfo.State == ExceptionState::Throwing) {
-            AnyRethrows = true;
-            // Add any new throw events from the handler
-            TryInfo.ThrowEvents =
-                HandlerInfo.ThrowEvents; // Replace instead of append
-          }
-        } else {
-          // This exception is not caught by this handler
-          StillUncaught.push_back(ThrowEvent);
-        }
+      if (canCatchLocalType(CaughtType, ThrowEvent.Type.value())) {
+        CaughtSomething = true;
+      } else {
+        // This exception is not caught by this handler
+        StillUncaught.push_back(ThrowEvent);
       }
     }
 
     UncaughtExceptions = StillUncaught;
+
+    // A handler's own throws only happen if it runs at all.
+    if (CaughtSomething && HandlerInfo.State == ExceptionState::Throwing) {
+      AnyHandlerThrows = true;
+      llvm::append_range(ThrownByHandlers, HandlerInfo.ThrowEvents);
+      // `throw;` in a typed handler resends the type it caught. The handler
+      // names it as a reference, but what travels is the object.
+      if (HandlerInfo.HasBareRethrow)
+        ThrownByHandlers.emplace_back(
+            CaughtType.getNonReferenceType(),
+            llvm::SmallVector<GlobalExceptionCondition, 4>{});
+    }
+
     // If all exceptions are caught, we're done
-    if (UncaughtExceptions.empty()) {
+    if (UncaughtExceptions.empty() && !UnnamedEscape) {
       AllCaught = true;
       break;
     }
   }
 
   // Update the try-catch block's exception state
-  if (!AllCaught) {
-    // Some exceptions are not caught
-    TryInfo.State = ExceptionState::Throwing;
-    // Only keep the uncaught exceptions
-    TryInfo.ThrowEvents = UncaughtExceptions;
-  } else if (AnyRethrows) {
-    // All exceptions are caught, but some are rethrown
-    TryInfo.State = ExceptionState::Throwing;
-    // ThrowEvents already contains only the rethrown exceptions
-  } else {
-    // All exceptions are caught and none are rethrown
-    TryInfo.State = ExceptionState::NotThrowing;
+  TryInfo.ThrowEvents = std::move(UncaughtExceptions);
+  llvm::append_range(TryInfo.ThrowEvents, ThrownByHandlers);
+  TryInfo.State = (AllCaught && !AnyHandlerThrows)
+                      ? ExceptionState::NotThrowing
+                      : ExceptionState::Throwing;
+  if (TryInfo.State == ExceptionState::NotThrowing)
     TryInfo.ThrowEvents.clear();
-  }
 
   // Cache the result
   TryBlockCache_[Try] = TryInfo;
@@ -604,38 +646,10 @@ void ASTBasedExceptionAnalyzer::analyzeThrowExpr(
       // not honour the exemption and rejects the annotated declaration.
       Info.NothrowRestsOnIgnored = true;
     }
-  } else {
-    // This is a rethrow (throw;)
-    // We need to find the nearest enclosing catch block
-    const Stmt *Current = Throw;
-    while (Current) {
-      const Stmt *Parent = getParentStmt(Current);
-      if (const CXXCatchStmt *Catch = dyn_cast_or_null<CXXCatchStmt>(Parent)) {
-        // We found the enclosing catch block
-        // Now we need to find the try block that contains this catch block
-        const Stmt *TryParent = getParentStmt(Catch);
-        if (const CXXTryStmt *Try = dyn_cast_or_null<CXXTryStmt>(TryParent)) {
-          // We found the try block
-          // For a rethrow, we rethrow whatever was caught
-          Info.State = ExceptionState::Throwing;
-
-          // If we have a catch-all, we rethrow the original exception
-          if (!Catch->getExceptionDecl()) {
-            auto TryIt = TryBlockCache_.find(Try);
-            if (TryIt != TryBlockCache_.end()) {
-              // Use the original throw events from the try block
-              Info.ThrowEvents = TryIt->second.ThrowEvents;
-            }
-          } else {
-            // Create a throw event for the caught type
-            Info.ThrowEvents.emplace_back(Catch->getCaughtType(), Conditions);
-          }
-        }
-        break;
-      }
-      Current = Parent;
-    }
   }
+  // A bare `throw;` never reaches here: analyzeStatement handles it before
+  // calling this, because naming what it rethrows needs the enclosing handler.
+  assert(Throw->getSubExpr() && "bare rethrow is handled by analyzeStatement");
 }
 
 void ASTBasedExceptionAnalyzer::analyzeFunctionCall(
@@ -717,6 +731,18 @@ void ASTBasedExceptionAnalyzer::analyzeFunctionCall(
       }
     }
 
+    // The other two ways of reaching a callee, the global map and a fresh
+    // analysis, both carry this across. Leaving it out here made a call
+    // contribute less merely because something earlier in the same translation
+    // unit had already visited the callee, so whether a function came out with
+    // ContainsUnknown set depended on the order its callers were walked in,
+    // and so on which unit reached it first.
+    if (LocalIt->second.ContainsUnknown) {
+      Info.ContainsUnknown = true;
+      if (LocalIt->second.State == ExceptionState::Unknown)
+        Info.State = ExceptionState::Unknown;
+    }
+
     return;
   }
 
@@ -727,7 +753,8 @@ void ASTBasedExceptionAnalyzer::analyzeFunctionCall(
     // Check if we have exception info for this USR in the global cache
     std::lock_guard<std::mutex> Lock(GEI_.USRToExceptionMapMutex);
     auto GlobalIt = GEI_.USRToExceptionMap.find(*USR);
-    if (GlobalIt != GEI_.USRToExceptionMap.end()) {
+    if (GlobalIt != GEI_.USRToExceptionMap.end() &&
+        !supersededByBody(GlobalIt->second, Callee)) {
       // Use the global exception info directly
 
       if (GlobalIt->second.State == ExceptionState::Throwing) {
@@ -886,8 +913,154 @@ void ASTBasedExceptionAnalyzer::analyzeCXXConstructExpr(
   analyzeFunctionCall(Construct->getConstructor(), Info);
 }
 
+void ASTBasedExceptionAnalyzer::analyzeVirtualCall(
+    const CXXMethodDecl *Method, LocalFunctionExceptionInfo &Info) {
+  // Under the open world the set of overriders is not knowable: a translation
+  // unit that is not in this compilation database can derive from the class and
+  // override with a body that throws. That is the honest assumption for a
+  // library, which is what most of the evaluated projects are - somebody else's
+  // code derives from spdlog's sink and duckdb's public classes.
+  //
+  // Analysing the statically named method instead, which is what happened
+  // before either assumption existed, is unsound under both: it annotates a
+  // caller as noexcept on the strength of a base implementation that may never
+  // run.
+  if (!ClosedWorld_) {
+    Info.ContainsUnknown = true;
+    Info.State = ExceptionState::Unknown;
+    return;
+  }
+
+  // Under the closed world every implementation that can run is in the
+  // project, so the call throws exactly when some overrider does. The set is
+  // the final overriders of this method in its own class and in everything
+  // derived from it, which is class hierarchy analysis over the static type's
+  // subtree - not every method that happens to share the name.
+  analyzeFunctionCall(Method, Info);
+
+  std::optional<std::string> USR =
+      cross_tu::CrossTranslationUnitContext::getLookupName(Method);
+  if (!USR) {
+    // No name to look the overriders up by, so their behaviour is unknown.
+    Info.ContainsUnknown = true;
+    Info.State = ExceptionState::Unknown;
+    return;
+  }
+
+  for (const auto &OverriderUSR : overridersOf(*USR)) {
+    std::lock_guard<std::mutex> Lock(GEI_.USRToExceptionMapMutex);
+    auto It = GEI_.USRToExceptionMap.find(OverriderUSR);
+    if (It == GEI_.USRToExceptionMap.end()) {
+      // The overrider exists but has not been analysed yet. Saying nothing
+      // about it would let the call look safe on the strength of the
+      // overriders that happen to have been reached first.
+      Info.ContainsUnknown = true;
+      if (Info.State != ExceptionState::Throwing)
+        Info.State = ExceptionState::Unknown;
+      continue;
+    }
+
+    if (It->second.State == ExceptionState::Throwing) {
+      Info.State = ExceptionState::Throwing;
+      // Deduplicated, because this is a union over a whole class hierarchy and
+      // the same exception type comes back from most of it. Without this the
+      // list grows by the number of overriders at every virtual call, the
+      // caller inherits the result, and its caller inherits that: duckdb was
+      // killed for memory 245 translation units into the phase.
+      //
+      // A throw event is identified by its type here. The conditions under
+      // which it is thrown are never collected - see getParentStmt - so they
+      // cannot distinguish two events, and if they are ever made to work this
+      // has to become part of the key.
+      for (const auto &ThrowEvent : It->second.ThrowEvents) {
+        if (llvm::any_of(Info.ThrowEvents, [&](const LocalThrowInfo &Seen) {
+              return Seen.SerializedCanonicalType ==
+                     ThrowEvent.SerializedCanonicalType;
+            }))
+          continue;
+        Info.ThrowEvents.emplace_back(ThrowEvent.SerializedCanonicalType,
+                                      ThrowEvent.Conditions);
+      }
+    } else if (It->second.ContainsUnknown) {
+      Info.ContainsUnknown = true;
+      if (It->second.State == ExceptionState::Unknown &&
+          Info.State != ExceptionState::Throwing)
+        Info.State = ExceptionState::Unknown;
+    }
+
+    if (It->second.NothrowRestsOnIgnored &&
+        It->second.ExceptionSpecType == EST_None)
+      Info.NothrowRestsOnIgnored = true;
+  }
+}
+
+/// Every method that transitively overrides \p USR.
+///
+/// The map records one step, so the closure is walked here. A class hierarchy
+/// can be deep and diamond-shaped, hence the seen set.
+llvm::SmallVector<OwningStringTy, 4>
+ASTBasedExceptionAnalyzer::overridersOf(llvm::StringRef USR) const {
+  llvm::SmallVector<OwningStringTy, 4> Result;
+  llvm::StringSet<> Seen;
+  llvm::SmallVector<OwningStringTy, 4> Pending{OwningStringTy(USR)};
+
+  std::lock_guard<std::mutex> Lock(GEI_.OverriddenToOverridersMutex);
+  while (!Pending.empty()) {
+    OwningStringTy Current = Pending.pop_back_val();
+    auto It = GEI_.OverriddenToOverriders.find(Current);
+    if (It == GEI_.OverriddenToOverriders.end())
+      continue;
+    for (const auto &Overrider : It->second) {
+      if (!Seen.insert(Overrider.getKey()).second)
+        continue;
+      Result.emplace_back(Overrider.getKey());
+      Pending.emplace_back(Overrider.getKey());
+    }
+  }
+
+  return Result;
+}
+
+const CXXMethodDecl *
+ASTBasedExceptionAnalyzer::dispatchedVirtualTarget(const CallExpr *Call) const {
+  // Only a call on an object can dispatch. A qualified call, a call on an
+  // object whose dynamic type is known, and a method or class marked final are
+  // all resolved at compile time, and Clang already knows how to tell:
+  // getDevirtualizedMethod returns the actual target when there is one.
+  //
+  // Keeping those cases resolved is not a refinement, it is the difference
+  // between a useful answer and none. Of six shapes probed, four - a qualified
+  // call, a call through a reference to a final class, and two calls on
+  // concrete local objects - are decided here and stay exact.
+  const auto *MemberCall = dyn_cast<CXXMemberCallExpr>(Call);
+  if (!MemberCall)
+    return nullptr;
+
+  const CXXMethodDecl *Method = MemberCall->getMethodDecl();
+  if (!Method || !Method->isVirtual())
+    return nullptr;
+
+  // `b.Base::act()` names its target outright and is not dispatched. This is a
+  // separate test from the one below because getDevirtualizedMethod does not
+  // make it: CodeGen checks the qualifier first, and so must this.
+  const auto *Callee = dyn_cast<MemberExpr>(MemberCall->getCallee()->IgnoreParens());
+  if (Callee && Callee->hasQualifier())
+    return nullptr;
+
+  const Expr *Object = MemberCall->getImplicitObjectArgument();
+  if (Object && Method->getDevirtualizedMethod(
+                    Object, Context_.getLangOpts().AppleKext))
+    return nullptr;
+
+  return Method;
+}
+
 void ASTBasedExceptionAnalyzer::analyzeCallExpr(
     const CallExpr *Call, LocalFunctionExceptionInfo &Info) {
+  if (const CXXMethodDecl *Dispatched = dispatchedVirtualTarget(Call)) {
+    analyzeVirtualCall(Dispatched, Info);
+    return;
+  }
   analyzeFunctionCall(Call->getDirectCallee(), Info);
 }
 
