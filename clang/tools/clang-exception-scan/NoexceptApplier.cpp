@@ -64,6 +64,7 @@ public:
     if (index::generateUSRForDecl(FD, USRBuf))
       return true;
 
+    bool NothrowRestsOnIgnored = false;
     {
       std::lock_guard<std::mutex> Lock(GEI_.USRToExceptionMapMutex);
       auto It = GEI_.USRToExceptionMap.find(USRBuf);
@@ -73,12 +74,23 @@ public:
       if (Info.State != ExceptionState::NotThrowing ||
           Info.ExceptionSpecType != EST_None)
         return true;
+      NothrowRestsOnIgnored = Info.NothrowRestsOnIgnored;
     }
 
     // From here on the function is one the analysis proved non-throwing, so
     // any remaining objection is a reason to leave the whole function alone
     // rather than to skip this one declaration of it. Annotating some
     // declarations of a function and not others does not compile.
+
+    // The analysis reached NotThrowing only by disregarding an exception type
+    // it was told to ignore, std::bad_alloc among them. The compiler does not
+    // share the exemption: it rejects the annotated declaration with "has a
+    // non-throwing exception specification but can still throw", and the
+    // translation unit stops compiling. Reporting such a function as a
+    // candidate is a judgement a reader can accept or decline; rewriting it is
+    // not, so the applier declines it.
+    if (NothrowRestsOnIgnored)
+      return refuse(USRBuf);
     const auto *FPT = FD->getType()->getAs<FunctionProtoType>();
     if (!FPT || FPT->getExceptionSpecType() != EST_None)
       return refuse(USRBuf);

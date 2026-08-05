@@ -76,6 +76,23 @@ inline GlobalThrowInfo fromLocal(const LocalThrowInfo &ThrowInfo,
   llvm_unreachable("No serialized canonical type and no type");
 }
 
+/// True when a function counts as NotThrowing only because an exception type
+/// the analysis was told to ignore was left out of the reckoning.
+///
+/// Ignoring std::bad_alloc is a defensible way to *report* candidates: a
+/// reader may well decide that running out of memory is fatal and not worth
+/// specifying. It is not a defensible basis for a rewrite. The compiler does
+/// not share the exemption, so annotating such a function produces
+/// "'f' has a non-throwing exception specification but can still throw" and
+/// the translation unit no longer compiles. That cost 182 of Open3D's 572
+/// translation units, all of them from one throw of std::bad_alloc in
+/// SmallVector.h.
+///
+/// The mark travels from callee to caller, because the exception escapes just
+/// as far as the missing specification lets it. A callee that already carries
+/// a nothrow specification stops it, since reaching it terminates instead of
+/// propagating.
+///
 /// Represents detailed exception information for a function
 struct LocalFunctionExceptionInfo {
   const FunctionDecl *Function; ///< The function declaration
@@ -87,6 +104,7 @@ struct LocalFunctionExceptionInfo {
       ThrowEvents; ///< Types of exceptions that can be thrown
   llvm::SmallVector<OwningStringTy, 4>
       NoexceptDependencies; ///< Function names this noexcept depends on
+  bool NothrowRestsOnIgnored = false; ///< See the comment above this struct
 };
 
 struct GlobalFunctionExceptionInfo {
@@ -99,6 +117,7 @@ struct GlobalFunctionExceptionInfo {
       ThrowEvents; ///< Types of exceptions that can be thrown
   llvm::SmallVector<OwningStringTy, 4>
       NoexceptDependencies; ///< Function names this noexcept depends on
+  bool NothrowRestsOnIgnored = false; ///< See LocalFunctionExceptionInfo
 };
 
 } // namespace exception_scan

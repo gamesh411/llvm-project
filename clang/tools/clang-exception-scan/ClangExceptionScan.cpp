@@ -83,6 +83,27 @@ static cl::opt<bool> IncludeSystemHeaders(
     "include-system-headers", cl::init(false),
     cl::desc("Also apply noexcept to functions in system headers "
              "(only meaningful with --ast-diff)"));
+// MainAnalysis is the largest phase, 56% of the run on Open3D, and running it
+// in parallel is the obvious speedup. It is wrong today, so this is opt-in and
+// exists to measure and to fix, not to use.
+//
+// The phase walks the translation units in dependency order, and that order is
+// load-bearing rather than merely a way to converge faster. analyzeFunction
+// consults the global exception map before it checks whether the translation
+// unit in hand actually holds the function's body, so the first translation
+// unit to touch a function writes the entry that stands. A unit that only has
+// a declaration records it as throwing, and the unit that owns the definition
+// then reads that back out of the cache and never looks at the body. Walking
+// dependencies first is what keeps that from happening.
+//
+// Measured on ctu_exception_spec.cpp with one binary: sequentially
+// safe_function is settled from the other translation unit, in parallel it is
+// not, and the fixed point reports convergence either way.
+static cl::opt<bool> ParallelMainAnalysis(
+    "parallel-main-analysis", cl::init(false),
+    cl::desc("Run the main analysis in parallel. Known to lose cross "
+             "translation unit results, see the comment at its use. For "
+             "measuring the headroom, not for real runs."));
 
 // AST diff filter flags — all on by default, use --no-X to disable.
 static cl::opt<bool> FilterAddresses(
@@ -724,6 +745,21 @@ int main(int argc, const char **argv) {
   }
 
   // --- Phase 5: Main Analysis ---
+  // The dominant phase: 47% of the run on spdlog, 59% on taskflow and 56% on
+  // Open3D, and it processes one translation unit at a time.
+  //
+  // Thread safety is not what keeps it sequential. Every write it makes to
+  // GlobalExceptionInfo already goes through that member's mutex, which is how
+  // CallGraphGenerator runs in parallel over the same state. Neither is it the
+  // work list: the change flag is cleared once per iteration and never between
+  // files, so the attribution a sequential pass gets is already only "every
+  // file from the first change onward".
+  //
+  // What keeps it sequential is that SortedSourcePaths is in dependency order
+  // and analyzeFunction depends on that order for its answers. See the comment
+  // on ParallelMainAnalysis: a translation unit holding only a declaration
+  // poisons the global entry for one holding the definition. Fix that and this
+  // phase can be parallelised, which is the single biggest speedup available.
   std::atomic<bool> ExceptionAnalyzerChanged{false};
   auto ExceptionAnalyzerFactory =
       std::make_unique<ExceptionAnalyzerActionFactory>(
@@ -731,7 +767,13 @@ int main(int argc, const char **argv) {
   bool ExceptionAnalyzerSuccess = runAnalysisUntilFixedPoint(
       "MainAnalysis", *Compilations, SortedSourcePaths,
       ExceptionAnalyzerFactory.get(), ExceptionAnalyzerChanged,
-      GEI.TUDependencies, runAnalysisPhaseSequential);
+      GEI.TUDependencies,
+      // Each runner is wrapped before the choice is made: the two differ in
+      // the constness of their reference parameters, so a conditional over the
+      // raw function pointers has no common type.
+      ParallelMainAnalysis
+          ? AnalysisPhaseRunner(runAnalysisPhaseParallel)
+          : AnalysisPhaseRunner(runAnalysisPhaseSequential));
   if (!ExceptionAnalyzerSuccess) {
     sync_errs << "Main analysis failed, stopping analysis...\n";
     return 1; // Exit if the phase failed

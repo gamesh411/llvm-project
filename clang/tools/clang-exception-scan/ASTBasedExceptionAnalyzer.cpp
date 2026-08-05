@@ -180,6 +180,7 @@ ASTBasedExceptionAnalyzer::analyzeFunction(const FunctionDecl *Func) {
       LocalInfo.State = GlobalIt->second.State;
       LocalInfo.ContainsUnknown = GlobalIt->second.ContainsUnknown;
       LocalInfo.ExceptionSpecType = GlobalIt->second.ExceptionSpecType;
+      LocalInfo.NothrowRestsOnIgnored = GlobalIt->second.NothrowRestsOnIgnored;
 
       for (const auto &ThrowEvent : GlobalIt->second.ThrowEvents) {
         LocalInfo.ThrowEvents.emplace_back(ThrowEvent.SerializedCanonicalType,
@@ -213,6 +214,7 @@ ASTBasedExceptionAnalyzer::analyzeFunction(const FunctionDecl *Func) {
       GlobalInfo.State = Info.State;
       GlobalInfo.ContainsUnknown = Info.ContainsUnknown;
       GlobalInfo.ExceptionSpecType = Info.ExceptionSpecType;
+      GlobalInfo.NothrowRestsOnIgnored = Info.NothrowRestsOnIgnored;
       for (const auto &ThrowEvent : Info.ThrowEvents)
         GlobalInfo.ThrowEvents.push_back(fromLocal(ThrowEvent, Context_));
       GEI_.USRToExceptionMap[*USR] = std::move(GlobalInfo);
@@ -249,6 +251,7 @@ ASTBasedExceptionAnalyzer::analyzeFunction(const FunctionDecl *Func) {
       GlobalInfo.State = Info.State;
       GlobalInfo.ContainsUnknown = Info.ContainsUnknown;
       GlobalInfo.ExceptionSpecType = Info.ExceptionSpecType;
+      GlobalInfo.NothrowRestsOnIgnored = Info.NothrowRestsOnIgnored;
       for (const auto &ThrowEvent : Info.ThrowEvents) {
         GlobalInfo.ThrowEvents.push_back(fromLocal(ThrowEvent, Context_));
       }
@@ -320,6 +323,7 @@ ASTBasedExceptionAnalyzer::analyzeFunction(const FunctionDecl *Func) {
     GlobalInfo.State = Info.State;
     GlobalInfo.ContainsUnknown = Info.ContainsUnknown;
     GlobalInfo.ExceptionSpecType = Info.ExceptionSpecType;
+    GlobalInfo.NothrowRestsOnIgnored = Info.NothrowRestsOnIgnored;
     for (const auto &ThrowEvent : Info.ThrowEvents) {
       GlobalInfo.ThrowEvents.push_back(fromLocal(ThrowEvent, Context_));
     }
@@ -594,6 +598,11 @@ void ASTBasedExceptionAnalyzer::analyzeThrowExpr(
     if (!ShouldIgnore) {
       Info.State = ExceptionState::Throwing;
       Info.ThrowEvents.emplace_back(ThrowType, Conditions);
+    } else {
+      // The function keeps its NotThrowing state so that it is still reported
+      // as a candidate, but it is no longer safe to rewrite: the compiler does
+      // not honour the exemption and rejects the annotated declaration.
+      Info.NothrowRestsOnIgnored = true;
     }
   } else {
     // This is a rethrow (throw;)
@@ -662,6 +671,12 @@ void ASTBasedExceptionAnalyzer::analyzeFunctionCall(
                               LocalIt->second.ThrowEvents.end());
     }
 
+    // An ignored exception escapes as far as the missing specification lets
+    // it, so a caller of an unannotatable callee is unannotatable too.
+    if (LocalIt->second.NothrowRestsOnIgnored &&
+        LocalIt->second.ExceptionSpecType == EST_None)
+      Info.NothrowRestsOnIgnored = true;
+
     if (LocalIt->second.State == ExceptionState::NotThrowing &&
         LocalIt->second.ExceptionSpecType == EST_None) {
       std::string CalleeName = Callee->getNameAsString() + "()";
@@ -729,6 +744,10 @@ void ASTBasedExceptionAnalyzer::analyzeFunctionCall(
         // TODO: check if we need to set Changed_ = true;
       }
 
+      if (GlobalIt->second.NothrowRestsOnIgnored &&
+          GlobalIt->second.ExceptionSpecType == EST_None)
+        Info.NothrowRestsOnIgnored = true;
+
       if (GlobalIt->second.State == ExceptionState::NotThrowing &&
           GlobalIt->second.ExceptionSpecType == EST_None) {
         std::string CalleeName = Callee->getNameAsString() + "()";
@@ -788,6 +807,10 @@ void ASTBasedExceptionAnalyzer::analyzeFunctionCall(
 
   // If not found in global cache, analyze the callee
   LocalFunctionExceptionInfo CalleeInfo = analyzeFunction(Callee);
+
+  if (CalleeInfo.NothrowRestsOnIgnored &&
+      CalleeInfo.ExceptionSpecType == EST_None)
+    Info.NothrowRestsOnIgnored = true;
 
   // If the callee is NotThrowing but has no specification, this function
   // depends on it for its noexcept status.
