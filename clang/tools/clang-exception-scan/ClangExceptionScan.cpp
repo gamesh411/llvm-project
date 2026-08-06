@@ -1276,6 +1276,8 @@ int main(int argc, const char **argv) {
         unsigned SpecLosses = 0;
         unsigned AmbiguousSites = 0;
         unsigned BranchFlips = 0;
+        unsigned ConstexprBranchFlips = 0;
+        unsigned PlainBranchFlips = 0;
         unsigned AmbiguousBranches = 0;
         unsigned BrokenTUs = 0;
         unsigned UnparsableTUs = 0;
@@ -1708,6 +1710,17 @@ int main(int argc, const char **argv) {
                   continue;
                 ++BranchFlips;
                 const ConstantBranchRecord *AR = ARecs.front();
+                // A flipped `if constexpr` discards the untaken branch, so
+                // comparing call sites would have found it anyway. A plain
+                // `if` keeps both branches in the AST whatever the condition
+                // folds to, so only the condition's value moved and nothing
+                // but evaluating it can see the change. Counting the two
+                // apart is what says how much of the effect is reachable
+                // only this way.
+                if (AR->IsConstexpr)
+                  ++ConstexprBranchFlips;
+                else
+                  ++PlainBranchFlips;
                 CallsOut << "  BRANCH CONDITION FLIPPED in " << File << "\n";
                 CallsOut << "    in: " << AR->CallerName << "\n";
                 CallsOut << "    "
@@ -1818,6 +1831,8 @@ int main(int argc, const char **argv) {
                    << AmbiguousSites << "\n";
             SumOut << "Folded branch conditions that flipped: " << BranchFlips
                    << "\n";
+            SumOut << "  In an if constexpr: " << ConstexprBranchFlips << "\n";
+            SumOut << "  In a plain if: " << PlainBranchFlips << "\n";
             SumOut << "  Undetermined (instantiations disagree): "
                    << AmbiguousBranches << "\n";
             SumOut << "TUs skipped (rewrite broke the parse): " << BrokenTUs
