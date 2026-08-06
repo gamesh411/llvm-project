@@ -153,6 +153,115 @@ static cl::opt<bool> UnorderedMainAnalysis(
     cl::desc("Run the main analysis over all files at once, ignoring "
              "dependency order. About 2x faster and known to disagree with "
              "the ordered walk; for measuring what the ordering costs."));
+static cl::opt<bool> ReportMemory(
+    "report-memory", cl::init(false),
+    cl::desc("Write global_footprint.txt, the text held by each global "
+             "structure. For finding what a project's peak memory is actually "
+             "made of rather than inferring it (default: off)"));
+static cl::opt<unsigned> AnalysisThreads(
+    "analysis-threads", cl::init(0),
+    cl::desc("Parse this many translation units at once (default: 0, one per "
+             "core). Peak memory is set by the parallel phases, where every "
+             "thread holds a whole AST that the allocator never returns to "
+             "the system, so this is the lever when a project runs out of "
+             "memory rather than out of time."));
+
+namespace {
+/// The thread pool sizing every parallel phase uses, so that --analysis-threads
+/// means the same thing everywhere. Zero keeps LLVM's default of one per core.
+llvm::ThreadPoolStrategy analysisThreadStrategy() {
+  return AnalysisThreads > 0 ? llvm::hardware_concurrency(AnalysisThreads)
+                             : llvm::hardware_concurrency();
+}
+
+/// Writes how many bytes of text each global structure is holding.
+///
+/// Peak memory has been attributed to the wrong structure twice by reasoning
+/// from a project's size, so this counts the strings instead. It measures text
+/// only, not container overhead, which is the part that can actually be
+/// removed by storing something once instead of many times.
+void reportGlobalFootprint(const clang::exception_scan::GlobalExceptionInfo &GEI,
+                           const std::string &OutputDirPath) {
+  std::error_code EC;
+  llvm::raw_fd_ostream Out(OutputDirPath + "/global_footprint.txt", EC);
+  if (EC)
+    return;
+
+  auto MB = [](size_t Bytes) { return Bytes / 1048576.0; };
+  size_t USRKeys = 0, ThrowTypes = 0, ThrowConds = 0, Deps = 0;
+  size_t ThrowCount = 0, MaxThrowType = 0, MaxEvents = 0;
+  llvm::StringRef WorstFn;
+  for (const auto &E : GEI.USRToExceptionMap) {
+    USRKeys += E.getKey().size();
+    size_t Here = 0;
+    for (const auto &T : E.second.ThrowEvents) {
+      ThrowTypes += T.SerializedCanonicalType.size();
+      Here += T.SerializedCanonicalType.size();
+      MaxThrowType =
+          std::max(MaxThrowType, T.SerializedCanonicalType.size());
+      ThrowConds += T.Conditions.size() * sizeof(T.Conditions[0]);
+      ++ThrowCount;
+    }
+    if (Here > MaxEvents) {
+      MaxEvents = Here;
+      WorstFn = E.getKey();
+    }
+    for (const auto &D : E.second.NoexceptDependencies)
+      Deps += D.size();
+  }
+
+  size_t DefKeys = 0, DefPaths = 0, DefEntries = 0;
+  for (const auto &E : GEI.USRToDefinedInTUMap) {
+    DefKeys += E.getKey().size();
+    for (const auto &TU : E.second) {
+      DefPaths += TU.getKey().size();
+      ++DefEntries;
+    }
+  }
+
+  size_t TUKeys = 0, TUUSRs = 0;
+  for (const auto &E : GEI.TUToUSRMap) {
+    TUKeys += E.getKey().size();
+    for (const auto &U : E.second)
+      TUUSRs += U.getKey().size();
+  }
+
+  size_t FnKeys = 0, FnFields = 0;
+  for (const auto &E : GEI.USRToFunctionMap) {
+    FnKeys += E.getKey().size();
+    FnFields += E.second.USR.size() + E.second.FunctionName.size() +
+                E.second.TU.size() + E.second.SourceLocFile.size();
+  }
+
+  size_t CallUSRs = 0;
+  for (const auto &C : GEI.CallDependencies)
+    CallUSRs += C.CallerUSR.size() + C.CalleeUSR.size() + C.CallLocFile.size();
+
+  Out << "=== Text held by the global structures ===\n\n";
+  Out << llvm::format("USRToExceptionMap keys        %10.1f MB\n", MB(USRKeys));
+  Out << llvm::format("  throw event type strings    %10.1f MB  (%zu events)\n",
+                      MB(ThrowTypes), ThrowCount);
+  Out << llvm::format("  throw event conditions      %10.1f MB\n",
+                      MB(ThrowConds));
+  Out << llvm::format("  noexcept dependencies       %10.1f MB\n", MB(Deps));
+  Out << llvm::format("USRToDefinedInTUMap keys      %10.1f MB\n", MB(DefKeys));
+  Out << llvm::format("  TU paths                    %10.1f MB  (%zu entries)\n",
+                      MB(DefPaths), DefEntries);
+  Out << llvm::format("TUToUSRMap keys               %10.1f MB\n", MB(TUKeys));
+  Out << llvm::format("  USR copies                  %10.1f MB\n", MB(TUUSRs));
+  Out << llvm::format("USRToFunctionMap keys         %10.1f MB\n", MB(FnKeys));
+  Out << llvm::format("  fields                      %10.1f MB\n", MB(FnFields));
+  Out << llvm::format("CallDependencies strings      %10.1f MB\n",
+                      MB(CallUSRs));
+  Out << llvm::format(
+      "\nTOTAL TEXT                    %10.1f MB\n",
+      MB(USRKeys + ThrowTypes + ThrowConds + Deps + DefKeys + DefPaths +
+         TUKeys + TUUSRs + FnKeys + FnFields + CallUSRs));
+  Out << "\nWorst single function by throw-event text: "
+      << llvm::format("%.1f MB\n", MB(MaxEvents)) << "  " << WorstFn << "\n";
+  Out << llvm::format("Longest single type string: %zu B\n", MaxThrowType);
+}
+} // namespace
 
 // AST diff filter flags — all on by default, use --no-X to disable.
 static cl::opt<bool> FilterAddresses(
@@ -371,7 +480,7 @@ AnalysisPhaseResult runAnalysisPhaseParallel(
   std::mutex AnalysisPhaseMutex;
   std::mutex ChangedFilesMutex;
   sync_outs << "Running " << PhaseName << " in parallel on all files... \n";
-  llvm::DefaultThreadPool Pool;
+  llvm::DefaultThreadPool Pool(analysisThreadStrategy());
   ChangedFlag.store(
       false,
       std::memory_order_release); // Ensure the flag is clear before starting
@@ -846,6 +955,9 @@ int main(int argc, const char **argv) {
   // Report combined analysis statistics
   reportAnalysisStats(GEI, OutputDirPath);
 
+  if (ReportMemory)
+    reportGlobalFootprint(GEI, OutputDirPath);
+
   // Report functions called within try blocks
   reportFunctionsCalledInTryBlocks(GEI, OutputDirPath);
 
@@ -974,7 +1086,7 @@ int main(int argc, const char **argv) {
     {
       ScopedPhaseTimer Timer("ast-diff rewrite");
       std::atomic<size_t> ApplierProgress{0};
-      llvm::DefaultThreadPool Pool;
+      llvm::DefaultThreadPool Pool(analysisThreadStrategy());
       for (const std::string &File : SortedSourcePaths) {
         Pool.async([&, File] {
           IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS =
@@ -1105,7 +1217,7 @@ int main(int argc, const char **argv) {
         // - so it is off unless asked for.
         if (ASTTextDump) {
           ScopedPhaseTimer Timer("ast-diff dump (both parses)");
-          llvm::DefaultThreadPool Pool;
+          llvm::DefaultThreadPool Pool(analysisThreadStrategy());
           for (size_t I = 0; I < AffectedTUs.size(); ++I) {
             Pool.async([&, I] {
               const std::string &File = AffectedTUs[I];
@@ -1326,7 +1438,7 @@ int main(int argc, const char **argv) {
             // the peak. This is the constant to lower if a project runs out of
             // memory before it runs out of patience.
             const size_t CallBatchSize =
-                2 * std::max(1u, llvm::hardware_concurrency().compute_thread_count());
+                2 * std::max(1u, analysisThreadStrategy().compute_thread_count());
 
             for (size_t BatchBegin = 0; BatchBegin < AffectedTUs.size();
                  BatchBegin += CallBatchSize) {
@@ -1335,7 +1447,7 @@ int main(int argc, const char **argv) {
 
             {
               ScopedPhaseTimer Timer("ast-diff callsites (both parses)");
-              llvm::DefaultThreadPool Pool;
+              llvm::DefaultThreadPool Pool(analysisThreadStrategy());
               for (size_t I = BatchBegin; I < BatchEnd; ++I) {
                 Pool.async([&, I] {
                   IntrusiveRefCntPtr<llvm::vfs::FileSystem> LocalRealVFS =
