@@ -1137,6 +1137,13 @@ const CXXMethodDecl *findSpecialMember(const CXXRecordDecl *RD,
 
 const CXXRecordDecl *
 ASTBasedExceptionAnalyzer::recordOfElement(QualType T) const {
+  // A translation unit that failed to parse still reaches the analysis, and
+  // the declarations it leaves behind can carry a null type where recovery
+  // gave up. Asking such a type anything aborts the process, so a whole
+  // project is lost because some of its units did not compile.
+  if (T.isNull())
+    return nullptr;
+
   // Array extents are stripped so that an array member is treated as its
   // elements, which is what the compiler-provided operations act on.
   QualType U = T.getCanonicalType();
