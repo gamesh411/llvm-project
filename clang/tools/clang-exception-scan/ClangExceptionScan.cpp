@@ -83,6 +83,14 @@ static cl::opt<bool> IncludeSystemHeaders(
     "include-system-headers", cl::init(false),
     cl::desc("Also apply noexcept to functions in system headers "
              "(only meaningful with --ast-diff)"));
+// The rewrite lives in an overlay filesystem, so when a translation unit stops
+// parsing there is no way to look at the text the compiler was actually given.
+// Without this, a bad insertion point and a bad decision about which
+// declaration to annotate produce the same symptom and cannot be told apart.
+static cl::opt<std::string> DumpRewrites(
+    "dump-rewrites", cl::init(""),
+    cl::desc("Write the rewritten file contents to this directory "
+             "(diagnostic, for --ast-diff)"));
 // MainAnalysis is the largest phase, 56% of the run on Open3D, and running it
 // over all files at once is worth about 2x on the whole run. It still cannot
 // be the default, and the reason is worth stating precisely because the
@@ -1155,6 +1163,28 @@ int main(int argc, const char **argv) {
 
     const llvm::StringMap<std::string> RewrittenFiles =
         materializeRewrites(Insertions, Refused, CFiles);
+
+    if (!DumpRewrites.empty()) {
+      if (std::error_code EC = llvm::sys::fs::create_directories(DumpRewrites)) {
+        llvm::errs() << "cannot create " << DumpRewrites << ": " << EC.message()
+                     << "\n";
+      } else {
+        for (const auto &[Path, Content] : RewrittenFiles) {
+          // The path becomes the file name, so that two headers sharing a base
+          // name in different directories do not overwrite one another.
+          std::string Flat(Path);
+          std::replace(Flat.begin(), Flat.end(), '/', '_');
+          llvm::SmallString<256> Out(DumpRewrites);
+          llvm::sys::path::append(Out, Flat);
+          std::error_code WEC;
+          llvm::raw_fd_ostream OS(Out, WEC, llvm::sys::fs::OF_Text);
+          if (!WEC)
+            OS << Content;
+        }
+        sync_outs << "Dumped " << RewrittenFiles.size() << " rewritten file(s) to "
+                  << DumpRewrites << "\n";
+      }
+    }
 
     sync_outs << "Headers also reached by C translation units, left alone: "
               << CFiles.size() << "\n";

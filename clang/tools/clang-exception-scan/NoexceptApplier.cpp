@@ -184,6 +184,15 @@ private:
         llvm::StringRef Text = Next->getRawIdentifier();
         IsQualifier = Text == "const" || Text == "volatile";
       }
+      // findNextToken walks the character buffer, so a preprocessor directive
+      // is just a `#` followed by an identifier to it. Inserting in front of
+      // that `#` stops it being the first token on its line and it stops being
+      // a directive: either the declaration no longer parses, or a conditional
+      // loses a delimiter and some later #endif closes the wrong #if. Both
+      // happen in mysql-server, where a declarator followed by #ifdef, #else
+      // or #endif is a recurring shape in the PSI headers.
+      if (Next->is(tok::hash))
+        return {};
       if (!IsQualifier)
         return Next->getLocation();
       Loc = Next->getLocation();
@@ -213,6 +222,18 @@ public:
       recordCReachableFiles(Context.getSourceManager());
       return;
     }
+    // A translation unit that did not parse cleanly still yields an AST, but a
+    // recovered one, and recovery reshapes the declarations it could not make
+    // sense of. OpenCV's Java bindings do not find jni.h, and in the AST that
+    // comes back from them every explicit specialization of cv::saturate_cast
+    // appears as a plain function: the guard against annotating a
+    // specialization cannot fire, because there is no longer anything that
+    // looks like one. The rewrite is shared by every translation unit, so the
+    // insertion those two unbuildable files contributed made saturate.hpp
+    // reject its own specializations and took 71% of the project's units down
+    // with it. An insertion is only ever as good as the parse it came from.
+    if (Context.getDiagnostics().hasErrorOccurred())
+      return;
     NoexceptInsertVisitor Visitor(Context, Insertions_, Refused_, Mutex_, GEI_,
                                   Opts_);
     Visitor.TraverseDecl(Context.getTranslationUnitDecl());
