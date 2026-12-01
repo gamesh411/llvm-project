@@ -17,8 +17,8 @@ class USRMappingConsumerTest : public ::testing::Test {
 protected:
   void SetUp() override {
     GEI.USRToFunctionMap.clear();
-    GEI.TUToUSRMap.clear();
     GEI.USRToDefinedInTUMap.clear();
+    GEI.TUPathPool.clear();
     GEI.CallDependencies.clear();
     GEI.TUDependencies.clear();
     GEI.NoexceptDependees.clear();

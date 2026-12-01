@@ -22,8 +22,8 @@ protected:
   void runNoexceptApplier(const std::string &Code,
                           const std::string &FileName = "input.cpp") {
     GEI.USRToFunctionMap.clear();
-    GEI.TUToUSRMap.clear();
     GEI.USRToDefinedInTUMap.clear();
+    GEI.TUPathPool.clear();
     GEI.CallDependencies.clear();
     GEI.USRToExceptionMap.clear();
 
