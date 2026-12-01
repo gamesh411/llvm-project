@@ -151,6 +151,16 @@ static cl::opt<bool> ClosedWorld(
              "virtual function, so a call through a base resolves to the "
              "overriders present here. Only sound for a whole program "
              "(default: off, treat dispatched calls as unknown)"));
+// std::bad_alloc escapes from almost every allocation, so honouring it makes
+// nearly every call chain above one throwing and the candidate set collapses.
+// Disregarding it is a judgement about what a reader wants to be told, not a
+// fact about the code, which is why it is a switch and why the applier refuses
+// a function whose conclusion rested on it either way.
+static cl::opt<bool> BadAllocThrows(
+    "bad-alloc-throws", cl::init(false),
+    cl::desc("Treat std::bad_alloc as an ordinary exception type instead of "
+             "disregarding it. Sound, and it removes most candidates "
+             "(default: off, bad_alloc is ignored)"));
 static cl::opt<bool> ASTTextDump(
     "ast-text-dump", cl::init(false),
     cl::desc("Write ast_diff.txt and ast_diff_decls.txt. Diagnostic only, and "
@@ -383,6 +393,7 @@ public:
         // In the main analysis run, use the AST-based analyzer
         ASTBasedExceptionAnalyzer ExceptionAnalyzer(Context, GCG_);
         ExceptionAnalyzer.closedWorld(ClosedWorld);
+        ExceptionAnalyzer.ignoreBadAlloc(!BadAllocThrows);
         FunctionSeeder(ExceptionAnalyzer)
             .TraverseDecl(Context.getTranslationUnitDecl());
         if (ExceptionAnalyzer.hasChanged()) {
