@@ -114,18 +114,25 @@ struct GlobalExceptionInfo {
   // TUDependencyGraph handles synchronized access to its internal data,
   // that is why we don't need a mutex here.
 
+  /// Owns the text of every translation unit path referred to below.
+  ///
+  /// A project has a few thousand translation units and a few million
+  /// functions, and nearly every function is defined in a header that many of
+  /// them include, so storing the path itself in each function's set copied a
+  /// hundred-odd bytes several million times. Open3D spent 1.1 GB that way.
+  /// StringMap never moves an entry once allocated, so a reference into this
+  /// pool stays valid for the run.
+  llvm::StringSet<> TUPathPool;
+
   // TODO: Handle functions defined in multiple TUs and use build
   // information to determine which TU should be considered when looking
   // for the definition of a function. A function can be defined in
   // multiple TUs without violating the one definition rule. These TUs are
   // not necessarily used together.
-  llvm::StringMap<llvm::StringSet<>>
-      USRToDefinedInTUMap;                     ///< Map from USR to list of TUs
-  mutable std::mutex USRToDefinedInTUMapMutex; ///< Mutex for USR to TU map
-
-  llvm::StringMap<llvm::StringSet<>>
-      TUToUSRMap;                     ///< Map from TU to list of USRs
-  mutable std::mutex TUToUSRMapMutex; ///< Mutex for TU to USR map
+  llvm::StringMap<llvm::DenseSet<llvm::StringRef>>
+      USRToDefinedInTUMap; ///< Map from USR to the TUs defining it. The
+                           ///< references point into TUPathPool.
+  mutable std::mutex USRToDefinedInTUMapMutex; ///< Guards the map and the pool
 
   /// Map from a virtual method to the methods that directly override it.
   ///

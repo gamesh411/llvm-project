@@ -158,6 +158,17 @@ static cl::opt<bool> ReportMemory(
     cl::desc("Write global_footprint.txt, the text held by each global "
              "structure. For finding what a project's peak memory is actually "
              "made of rather than inferring it (default: off)"));
+// Both of these rebuild the translation unit graph as a
+// std::map<std::string, std::set<std::string>>, keyed and valued by full paths,
+// and they do it once each rather than sharing one. On mysql-server that is up
+// to 4232 squared edges at about 190 bytes apiece, twice over, and it is what
+// killed the run: every result the analysis produces was already written to
+// disk, and the process died drawing a 2.4 GB picture of the dependency graph.
+static cl::opt<bool> ReportTUGraph(
+    "report-tu-graph", cl::init(false),
+    cl::desc("Write tu_dependencies.dot and report dependency cycles. "
+             "Diagnostic only, and it holds the whole translation unit graph "
+             "in memory twice (default: off)"));
 static cl::opt<unsigned> AnalysisThreads(
     "analysis-threads", cl::init(0),
     cl::desc("Parse this many translation units at once (default: 0, one per "
@@ -210,21 +221,16 @@ void reportGlobalFootprint(const clang::exception_scan::GlobalExceptionInfo &GEI
       Deps += D.size();
   }
 
-  size_t DefKeys = 0, DefPaths = 0, DefEntries = 0;
+  size_t DefKeys = 0, DefEntries = 0;
   for (const auto &E : GEI.USRToDefinedInTUMap) {
     DefKeys += E.getKey().size();
-    for (const auto &TU : E.second) {
-      DefPaths += TU.getKey().size();
-      ++DefEntries;
-    }
+    DefEntries += E.second.size();
   }
 
-  size_t TUKeys = 0, TUUSRs = 0;
-  for (const auto &E : GEI.TUToUSRMap) {
-    TUKeys += E.getKey().size();
-    for (const auto &U : E.second)
-      TUUSRs += U.getKey().size();
-  }
+  // The pool holds each path once, however many functions name it.
+  size_t PoolPaths = 0;
+  for (const auto &E : GEI.TUPathPool)
+    PoolPaths += E.getKey().size();
 
   size_t FnKeys = 0, FnFields = 0;
   for (const auto &E : GEI.USRToFunctionMap) {
@@ -245,21 +251,61 @@ void reportGlobalFootprint(const clang::exception_scan::GlobalExceptionInfo &GEI
                       MB(ThrowConds));
   Out << llvm::format("  noexcept dependencies       %10.1f MB\n", MB(Deps));
   Out << llvm::format("USRToDefinedInTUMap keys      %10.1f MB\n", MB(DefKeys));
-  Out << llvm::format("  TU paths                    %10.1f MB  (%zu entries)\n",
-                      MB(DefPaths), DefEntries);
-  Out << llvm::format("TUToUSRMap keys               %10.1f MB\n", MB(TUKeys));
-  Out << llvm::format("  USR copies                  %10.1f MB\n", MB(TUUSRs));
+  Out << llvm::format("TUPathPool                    %10.1f MB  (%zu paths)\n",
+                      MB(PoolPaths), GEI.TUPathPool.size());
   Out << llvm::format("USRToFunctionMap keys         %10.1f MB\n", MB(FnKeys));
   Out << llvm::format("  fields                      %10.1f MB\n", MB(FnFields));
   Out << llvm::format("CallDependencies strings      %10.1f MB\n",
                       MB(CallUSRs));
   Out << llvm::format(
       "\nTOTAL TEXT                    %10.1f MB\n",
-      MB(USRKeys + ThrowTypes + ThrowConds + Deps + DefKeys + DefPaths +
-         TUKeys + TUUSRs + FnKeys + FnFields + CallUSRs));
+      MB(USRKeys + ThrowTypes + ThrowConds + Deps + DefKeys + PoolPaths +
+         FnKeys + FnFields + CallUSRs));
   Out << "\nWorst single function by throw-event text: "
       << llvm::format("%.1f MB\n", MB(MaxEvents)) << "  " << WorstFn << "\n";
   Out << llvm::format("Longest single type string: %zu B\n", MaxThrowType);
+
+  // Text turned out to be the smaller half. An entry of USRToExceptionMap once
+  // measured 2688 bytes here, of which 2208 were the inline capacity of
+  // ThrowEvents, reserved whether or not the function threw anything. Counting
+  // only the strings hid that, and hiding it is what sent two earlier attempts
+  // at this looking in the wrong place.
+  using clang::exception_scan::CallDependency;
+  using clang::exception_scan::FunctionMappingInfo;
+  using clang::exception_scan::GlobalFunctionExceptionInfo;
+  using clang::exception_scan::NoexceptDependeeInfo;
+  auto GB = [](size_t Bytes) { return Bytes / 1073741824.0; };
+  const size_t ExcBytes =
+      GEI.USRToExceptionMap.size() *
+      (sizeof(llvm::StringMapEntry<GlobalFunctionExceptionInfo>) + 2 * 8);
+  const size_t FnBytes =
+      GEI.USRToFunctionMap.size() *
+      (sizeof(llvm::StringMapEntry<FunctionMappingInfo>) + 2 * 8);
+  const size_t CallBytes = GEI.CallDependencies.size() * sizeof(CallDependency) * 2;
+  // A DenseSet of references: two words per entry, and the set is kept at
+  // roughly twice the entries it holds. The paths themselves live in the pool.
+  const size_t DefInTUBytes = DefEntries * sizeof(llvm::StringRef) * 2;
+  const size_t DependeeBytes =
+      GEI.NoexceptDependees.size() * sizeof(NoexceptDependeeInfo);
+
+  Out << "\n=== Structure, not text ===\n\n";
+  Out << llvm::format("USRToExceptionMap   %10zu entries  %8.2f GB  (%zu B each)\n",
+                      GEI.USRToExceptionMap.size(), GB(ExcBytes),
+                      sizeof(GlobalFunctionExceptionInfo));
+  Out << llvm::format("USRToFunctionMap    %10zu entries  %8.2f GB  (%zu B each)\n",
+                      GEI.USRToFunctionMap.size(), GB(FnBytes),
+                      sizeof(FunctionMappingInfo));
+  Out << llvm::format("CallDependencies    %10zu entries  %8.2f GB  (%zu B each)\n",
+                      GEI.CallDependencies.size(), GB(CallBytes),
+                      sizeof(CallDependency));
+  Out << llvm::format("USRToDefinedInTUMap %10zu entries  %8.2f GB  (references into TUPathPool)\n",
+                      DefEntries, GB(DefInTUBytes));
+  Out << llvm::format("NoexceptDependees   %10zu entries  %8.2f GB  (%zu B each)\n",
+                      GEI.NoexceptDependees.size(), GB(DependeeBytes),
+                      sizeof(NoexceptDependeeInfo));
+  Out << llvm::format("\nTOTAL STRUCTURE                       %8.2f GB\n",
+                      GB(ExcBytes + FnBytes + CallBytes + DefInTUBytes +
+                         DependeeBytes));
 }
 } // namespace
 
@@ -961,25 +1007,28 @@ int main(int argc, const char **argv) {
   // Report functions called within try blocks
   reportFunctionsCalledInTryBlocks(GEI, OutputDirPath);
 
-  // Generate call graph visualization
-  std::string DotFilePath = std::string(OutputDirPath) + "/tu_dependencies.dot";
-  generateDependencyDotFile(GEI, DotFilePath);
+  if (ReportTUGraph) {
+    // Generate call graph visualization
+    std::string DotFilePath =
+        std::string(OutputDirPath) + "/tu_dependencies.dot";
+    generateDependencyDotFile(GEI, DotFilePath);
 
-  // Detect and report cycles
-  auto Cycles = detectTUCycles(GEI);
-  if (!Cycles.empty()) {
-    llvm::errs() << "Detected translation unit dependency cycles:\n";
-    for (const auto &Cycle : Cycles) {
-      llvm::errs() << "  Cycle: ";
-      for (size_t i = 0; i < Cycle.size(); ++i) {
-        if (i > 0)
-          llvm::errs() << " -> ";
-        llvm::errs() << Cycle[i];
+    // Detect and report cycles
+    auto Cycles = detectTUCycles(GEI);
+    if (!Cycles.empty()) {
+      llvm::errs() << "Detected translation unit dependency cycles:\n";
+      for (const auto &Cycle : Cycles) {
+        llvm::errs() << "  Cycle: ";
+        for (size_t i = 0; i < Cycle.size(); ++i) {
+          if (i > 0)
+            llvm::errs() << " -> ";
+          llvm::errs() << Cycle[i];
+        }
+        llvm::errs() << "\n";
       }
-      llvm::errs() << "\n";
+    } else {
+      llvm::errs() << "No translation unit dependency cycles detected.\n";
     }
-  } else {
-    llvm::errs() << "No translation unit dependency cycles detected.\n";
   }
 
   } // end of full analysis path

@@ -49,6 +49,41 @@ bool supersededByBody(const GlobalFunctionExceptionInfo &Cached,
   return Cached.FromDeclarationOnly && Func && Func->hasBody();
 }
 
+/// True when an event of this type is already recorded.
+///
+/// A throw event is identified by its type. The conditions under which it is
+/// thrown are never collected - see getParentStmt - so they cannot distinguish
+/// two events, and if they are ever made to work this has to become part of
+/// the key.
+bool alreadyThrows(llvm::ArrayRef<LocalThrowInfo> Events,
+                   llvm::StringRef Type) {
+  return llvm::any_of(Events, [&](const LocalThrowInfo &Seen) {
+    return Seen.SerializedCanonicalType == Type;
+  });
+}
+
+/// Unions throw events into \p Dst instead of concatenating them.
+///
+/// Exception types are unioned along the call graph and the same handful of
+/// types comes back from most of it, so a plain append makes the list grow by
+/// the number of callees at every level, and each caller inherits the inflated
+/// list of the level below. One Open3D constructor reached 167 MB of type
+/// strings this way, against a longest single type of 29 bytes.
+void appendUniqueThrowEvents(llvm::SmallVectorImpl<LocalThrowInfo> &Dst,
+                             llvm::ArrayRef<LocalThrowInfo> Src) {
+  for (const auto &Event : Src)
+    if (!alreadyThrows(Dst, Event.SerializedCanonicalType))
+      Dst.push_back(Event);
+}
+
+/// The same union, for events read back out of the global map.
+void appendUniqueThrowEvents(llvm::SmallVectorImpl<LocalThrowInfo> &Dst,
+                             llvm::ArrayRef<GlobalThrowInfo> Src) {
+  for (const auto &Event : Src)
+    if (!alreadyThrows(Dst, Event.SerializedCanonicalType))
+      Dst.emplace_back(Event.SerializedCanonicalType, Event.Conditions);
+}
+
 /// Stores the entry, reporting whether the conclusion moved rather than merely
 /// being written again. The caller must hold USRToExceptionMapMutex.
 ///
@@ -209,10 +244,8 @@ ASTBasedExceptionAnalyzer::analyzeFunction(const FunctionDecl *Func) {
       LocalInfo.ExceptionSpecType = GlobalIt->second.ExceptionSpecType;
       LocalInfo.NothrowRestsOnIgnored = GlobalIt->second.NothrowRestsOnIgnored;
 
-      for (const auto &ThrowEvent : GlobalIt->second.ThrowEvents) {
-        LocalInfo.ThrowEvents.emplace_back(ThrowEvent.SerializedCanonicalType,
-                                           ThrowEvent.Conditions);
-      }
+      appendUniqueThrowEvents(LocalInfo.ThrowEvents,
+                              GlobalIt->second.ThrowEvents);
 
       for (const auto &Dep : GlobalIt->second.NoexceptDependencies) {
         LocalInfo.NoexceptDependencies.push_back(Dep);
@@ -392,9 +425,7 @@ void ASTBasedExceptionAnalyzer::analyzeStatement(
     // Incorporate the cached state
     if (It->second.State == ExceptionState::Throwing) {
       Info.State = ExceptionState::Throwing;
-      Info.ThrowEvents.insert(Info.ThrowEvents.end(),
-                              It->second.ThrowEvents.begin(),
-                              It->second.ThrowEvents.end());
+      appendUniqueThrowEvents(Info.ThrowEvents, It->second.ThrowEvents);
     }
     return;
   }
@@ -487,7 +518,7 @@ void ASTBasedExceptionAnalyzer::analyzeTryCatch(
 
   // If the try block throws, check if all exceptions are caught
   bool AllCaught = false;
-  llvm::SmallVector<LocalThrowInfo, 2> UncaughtExceptions = TryInfo.ThrowEvents;
+  llvm::SmallVector<LocalThrowInfo, 0> UncaughtExceptions = TryInfo.ThrowEvents;
 
   // What the handlers themselves throw, which escapes the try statement just
   // as an uncaught exception does. Accumulated rather than assigned: each
@@ -497,7 +528,7 @@ void ASTBasedExceptionAnalyzer::analyzeTryCatch(
   // a rethrow of an exception nobody could name produces no event and still
   // throws. Deriving the state from the event list gets `catch (...) { throw; }`
   // exactly backwards.
-  llvm::SmallVector<LocalThrowInfo, 2> ThrownByHandlers;
+  llvm::SmallVector<LocalThrowInfo, 0> ThrownByHandlers;
   bool AnyHandlerThrows = false;
 
   // The try block throws but names nothing, so the types are unknown rather
@@ -539,7 +570,7 @@ void ASTBasedExceptionAnalyzer::analyzeTryCatch(
 
     // Check if this handler catches any of the uncaught exceptions
     QualType CaughtType = Handler->getCaughtType();
-    llvm::SmallVector<LocalThrowInfo, 2> StillUncaught;
+    llvm::SmallVector<LocalThrowInfo, 0> StillUncaught;
     bool CaughtSomething = false;
 
     for (auto &ThrowEvent : UncaughtExceptions) {
@@ -574,7 +605,7 @@ void ASTBasedExceptionAnalyzer::analyzeTryCatch(
       if (HandlerInfo.HasBareRethrow)
         ThrownByHandlers.emplace_back(
             CaughtType.getNonReferenceType(),
-            llvm::SmallVector<GlobalExceptionCondition, 4>{});
+            llvm::SmallVector<GlobalExceptionCondition, 0>{});
     }
 
     // If all exceptions are caught, we're done
@@ -605,8 +636,8 @@ void ASTBasedExceptionAnalyzer::analyzeThrowExpr(
   // Get the thrown type
   QualType ThrowType;
   OwningStringTy TypeName;
-  llvm::SmallVector<GlobalExceptionCondition, 4> Conditions = [this, Throw]() {
-    llvm::SmallVector<GlobalExceptionCondition, 4> Conditions;
+  llvm::SmallVector<GlobalExceptionCondition, 0> Conditions = [this, Throw]() {
+    llvm::SmallVector<GlobalExceptionCondition, 0> Conditions;
     const Stmt *Current = Throw;
     while (Current) {
       const Stmt *Parent = getParentStmt(Current);
@@ -680,9 +711,7 @@ void ASTBasedExceptionAnalyzer::analyzeFunctionCall(
   if (LocalIt != FunctionCache_.end()) {
     if (LocalIt->second.State == ExceptionState::Throwing) {
       Info.State = ExceptionState::Throwing;
-      Info.ThrowEvents.insert(Info.ThrowEvents.end(),
-                              LocalIt->second.ThrowEvents.begin(),
-                              LocalIt->second.ThrowEvents.end());
+      appendUniqueThrowEvents(Info.ThrowEvents, LocalIt->second.ThrowEvents);
     }
 
     // An ignored exception escapes as far as the missing specification lets
@@ -759,15 +788,7 @@ void ASTBasedExceptionAnalyzer::analyzeFunctionCall(
 
       if (GlobalIt->second.State == ExceptionState::Throwing) {
         Info.State = ExceptionState::Throwing;
-        // Create a local throw info from the global throw info
-        llvm::SmallVector<LocalThrowInfo, 2> LocalThrowEvents;
-        for (const auto &ThrowEvent : GlobalIt->second.ThrowEvents) {
-          LocalThrowEvents.emplace_back(ThrowEvent.SerializedCanonicalType,
-                                        ThrowEvent.Conditions);
-        }
-        Info.ThrowEvents.insert(Info.ThrowEvents.end(),
-                                LocalThrowEvents.begin(),
-                                LocalThrowEvents.end());
+        appendUniqueThrowEvents(Info.ThrowEvents, GlobalIt->second.ThrowEvents);
         // TODO: check if we need to set Changed_ = true;
       }
 
@@ -877,9 +898,7 @@ void ASTBasedExceptionAnalyzer::analyzeFunctionCall(
     // Make sure to propagate the throw events from the callee
     if (!CalleeInfo.ThrowEvents.empty()) {
       // Propagating throw events from callee
-      Info.ThrowEvents.insert(Info.ThrowEvents.end(),
-                              CalleeInfo.ThrowEvents.begin(),
-                              CalleeInfo.ThrowEvents.end());
+      appendUniqueThrowEvents(Info.ThrowEvents, CalleeInfo.ThrowEvents);
     } else {
       // TODO: Assert this this never the case
     }
@@ -962,25 +981,12 @@ void ASTBasedExceptionAnalyzer::analyzeVirtualCall(
 
     if (It->second.State == ExceptionState::Throwing) {
       Info.State = ExceptionState::Throwing;
-      // Deduplicated, because this is a union over a whole class hierarchy and
-      // the same exception type comes back from most of it. Without this the
-      // list grows by the number of overriders at every virtual call, the
-      // caller inherits the result, and its caller inherits that: duckdb was
-      // killed for memory 245 translation units into the phase.
-      //
-      // A throw event is identified by its type here. The conditions under
-      // which it is thrown are never collected - see getParentStmt - so they
-      // cannot distinguish two events, and if they are ever made to work this
-      // has to become part of the key.
-      for (const auto &ThrowEvent : It->second.ThrowEvents) {
-        if (llvm::any_of(Info.ThrowEvents, [&](const LocalThrowInfo &Seen) {
-              return Seen.SerializedCanonicalType ==
-                     ThrowEvent.SerializedCanonicalType;
-            }))
-          continue;
-        Info.ThrowEvents.emplace_back(ThrowEvent.SerializedCanonicalType,
-                                      ThrowEvent.Conditions);
-      }
+      // This is a union over a whole class hierarchy and the same exception
+      // type comes back from most of it. Without the union the list grows by
+      // the number of overriders at every virtual call, the caller inherits
+      // the result, and its caller inherits that: duckdb was killed for memory
+      // 245 translation units into the phase.
+      appendUniqueThrowEvents(Info.ThrowEvents, It->second.ThrowEvents);
     } else if (It->second.ContainsUnknown) {
       Info.ContainsUnknown = true;
       if (It->second.State == ExceptionState::Unknown &&
@@ -998,11 +1004,11 @@ void ASTBasedExceptionAnalyzer::analyzeVirtualCall(
 ///
 /// The map records one step, so the closure is walked here. A class hierarchy
 /// can be deep and diamond-shaped, hence the seen set.
-llvm::SmallVector<OwningStringTy, 4>
+llvm::SmallVector<OwningStringTy, 0>
 ASTBasedExceptionAnalyzer::overridersOf(llvm::StringRef USR) const {
-  llvm::SmallVector<OwningStringTy, 4> Result;
+  llvm::SmallVector<OwningStringTy, 0> Result;
   llvm::StringSet<> Seen;
-  llvm::SmallVector<OwningStringTy, 4> Pending{OwningStringTy(USR)};
+  llvm::SmallVector<OwningStringTy, 0> Pending{OwningStringTy(USR)};
 
   std::lock_guard<std::mutex> Lock(GEI_.OverriddenToOverridersMutex);
   while (!Pending.empty()) {

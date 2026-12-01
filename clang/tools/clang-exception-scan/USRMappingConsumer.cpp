@@ -76,12 +76,11 @@ private:
   void processFunctionDefinition(FunctionDecl *FD,
                                  const FunctionMappingInfo &Info) {
     {
-      std::lock_guard<std::mutex> Lock(GCG_.TUToUSRMapMutex);
-      GCG_.TUToUSRMap[Info.TU].insert(Info.USR);
-    }
-    {
+      // The pool is filled under the same lock as the map that points into it,
+      // so a reference can never outlive the entry it names.
       std::lock_guard<std::mutex> Lock(GCG_.USRToDefinedInTUMapMutex);
-      GCG_.USRToDefinedInTUMap[Info.USR].insert(Info.TU);
+      GCG_.USRToDefinedInTUMap[Info.USR].insert(
+          GCG_.TUPathPool.insert(Info.TU).first->getKey());
     }
 
     GCG_.TotalFunctionDefinitions++;

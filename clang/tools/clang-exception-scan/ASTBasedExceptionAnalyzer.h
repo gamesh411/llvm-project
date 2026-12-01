@@ -130,7 +130,7 @@ private:
                           LocalFunctionExceptionInfo &Info);
 
   /// Every method that transitively overrides \p USR.
-  llvm::SmallVector<OwningStringTy, 4>
+  llvm::SmallVector<OwningStringTy, 0>
   overridersOf(llvm::StringRef USR) const;
 
   /// Analyze the calls a constructor's member-initializer list performs.

@@ -51,21 +51,6 @@ void CallGraphVisitor::addCall(const FunctionDecl *Caller,
     }
   }
 
-  // This is not needed if we presuppose the USRMappingConsumer has already
-  // added the caller USR to the TUToUSRMap
-  //
-  // NOTE: If we were to merge the USRMappingConsumer and
-  // CallGraphGeneratorConsumer, we could add the caller USR to the TUToUSRMap
-  // here with an implementation like this:
-  //
-  // {
-  // std::lock_guard<std::mutex> Lock(GCG_.TUToUSRMapMutex);
-  // const auto Result = GCG_.TUToUSRMap[CurrentTU_].insert(*CallerUSR);
-  // if (Result.second) {
-  //   ChangesMade_ = true;
-  // }
-  // }
-
   // Add the TU dependency if the callee is defined in a different TU
   // We do not track dependencies for system headers, as they lead to false
   // dependencies between TUs.
@@ -81,8 +66,7 @@ void CallGraphVisitor::addCall(const FunctionDecl *Caller,
     // TODO: From the build system, we could narrow the set of potential TUs
     // that are linked together with the current TU. For now, we use all TUs
     // that have a function definition for the callee.
-    for (const auto &DefiningTUEntry : CalleeTU->getValue()) {
-      const StringRef DefiningTU = DefiningTUEntry.getKey();
+    for (const StringRef DefiningTU : CalleeTU->getValue()) {
       if (DefiningTU != CurrentTU_) {
         // Add the dependency to the TUDependencyGraph
         const auto &Result =
@@ -277,7 +261,7 @@ buildTUDependencyGraph(const GlobalExceptionInfo &GCG) {
         CalleeDefTU != GCG.USRToDefinedInTUMap.end()) {
       const auto &CallerTU = CallerIt->getValue().TU;
       const auto &CalleeDefTUValue = CalleeDefTU->getValue();
-      for (const auto &[CalleeTU, _] : CalleeDefTUValue) {
+      for (const StringRef CalleeTU : CalleeDefTUValue) {
         // Skip self-dependencies
         if (CallerTU == CalleeTU) {
           continue;

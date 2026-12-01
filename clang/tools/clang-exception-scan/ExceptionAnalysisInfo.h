@@ -34,20 +34,21 @@ struct LocalThrowInfo {
       SerializedCanonicalType; ///< String representation of the exception type,
                                ///< because we use this with AST matchers, we
                                ///< store it as a std::string
-  llvm::SmallVector<GlobalExceptionCondition, 4>
-      Conditions; ///< Conditions under which this type is thrown
+  /// Conditions under which this type is thrown. Zero inline capacity, for the
+  /// reason given on GlobalThrowInfo::Conditions.
+  llvm::SmallVector<GlobalExceptionCondition, 0> Conditions;
 
   // Constructor that takes a QualType and a SmallVector of
   // GlobalExceptionCondition
   LocalThrowInfo(
       QualType Type,
-      const llvm::SmallVector<GlobalExceptionCondition, 4> &Conditions)
+      const llvm::SmallVector<GlobalExceptionCondition, 0> &Conditions)
       : Type(Type), SerializedCanonicalType(Type.getAsString()),
         Conditions(Conditions) {}
 
   LocalThrowInfo(
       const std::string &SerializedCanonicalType,
-      const llvm::SmallVector<GlobalExceptionCondition, 4> &Conditions)
+      const llvm::SmallVector<GlobalExceptionCondition, 0> &Conditions)
       : SerializedCanonicalType(SerializedCanonicalType),
         Conditions(Conditions) {}
 };
@@ -56,8 +57,16 @@ struct GlobalThrowInfo {
   std::string
       SerializedCanonicalType; ///< We use std::string because we
                                ///< need to pass it to AST matchers eventually
-  llvm::SmallVector<GlobalExceptionCondition, 4>
-      Conditions; ///< Conditions under which this type is thrown
+  /// Conditions under which this type is thrown.
+  ///
+  /// Inline capacity is deliberately zero. A GlobalExceptionCondition is 264
+  /// bytes, so four of them reserved in place made this struct 1096 bytes, and
+  /// duckdb holds 3.8 million throw events against 68.9 MB of type text and no
+  /// conditions at all. That is close to 4 GB of empty buffers, accumulated
+  /// during MainAnalysis, which is the phase whose memory kills the largest
+  /// projects. The few events that do carry conditions can afford the
+  /// allocation.
+  llvm::SmallVector<GlobalExceptionCondition, 0> Conditions;
 };
 
 inline GlobalThrowInfo fromLocal(const LocalThrowInfo &ThrowInfo,
@@ -100,9 +109,9 @@ struct LocalFunctionExceptionInfo {
   bool ContainsUnknown; ///< Whether the function contains unknown elements
   ExceptionSpecificationType
       ExceptionSpecType; ///< The function's exception specification type
-  llvm::SmallVector<LocalThrowInfo, 2>
+  llvm::SmallVector<LocalThrowInfo, 0>
       ThrowEvents; ///< Types of exceptions that can be thrown
-  llvm::SmallVector<OwningStringTy, 4>
+  llvm::SmallVector<OwningStringTy, 0>
       NoexceptDependencies; ///< Function names this noexcept depends on
   bool NothrowRestsOnIgnored = false; ///< See the comment above this struct
 
@@ -126,9 +135,9 @@ struct GlobalFunctionExceptionInfo {
   bool ContainsUnknown; ///< Whether the function contains unknown elements
   ExceptionSpecificationType
       ExceptionSpecType; ///< The function's exception specification type
-  llvm::SmallVector<GlobalThrowInfo, 2>
+  llvm::SmallVector<GlobalThrowInfo, 0>
       ThrowEvents; ///< Types of exceptions that can be thrown
-  llvm::SmallVector<OwningStringTy, 4>
+  llvm::SmallVector<OwningStringTy, 0>
       NoexceptDependencies; ///< Function names this noexcept depends on
   bool NothrowRestsOnIgnored = false; ///< See LocalFunctionExceptionInfo
 
@@ -151,9 +160,9 @@ struct GlobalFunctionExceptionInfo {
 /// dependents that would draw the same conclusion again.
 inline bool sameConclusion(const GlobalFunctionExceptionInfo &A,
                            const GlobalFunctionExceptionInfo &B) {
-  auto SameConditions = [](const llvm::SmallVector<GlobalExceptionCondition, 4>
+  auto SameConditions = [](const llvm::SmallVector<GlobalExceptionCondition, 0>
                                &X,
-                           const llvm::SmallVector<GlobalExceptionCondition, 4>
+                           const llvm::SmallVector<GlobalExceptionCondition, 0>
                                &Y) {
     if (X.size() != Y.size())
       return false;

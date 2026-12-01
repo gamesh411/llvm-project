@@ -49,8 +49,15 @@ void clang::exception_scan::reportAllFunctions(
         *Out << " unknown definition\n";
       } else {
         *Out << " defined in ";
-        for (const auto &[TU, _] : DefinedInTUs->getValue()) {
-          *Out << TU.str() << ", ";
+        // Sorted, because the set is unordered and its order moves with the
+        // allocator. Two runs of the same analysis produced the same lines in
+        // a different order, which makes them impossible to diff against each
+        // other when checking that a change altered nothing.
+        llvm::SmallVector<StringRef, 8> DefiningTUs(
+            DefinedInTUs->getValue().begin(), DefinedInTUs->getValue().end());
+        llvm::sort(DefiningTUs);
+        for (const StringRef TU : DefiningTUs) {
+          *Out << TU << ", ";
         }
         *Out << '\n';
       }
