@@ -1,23 +1,23 @@
-// RUN: %clang_analyze_cc1 \
-// RUN:   -analyzer-checker=alpha.core.C11Lock \
-// RUN:   -analyzer-checker=alpha.unix.PthreadLock \
-// RUN:   -verify %s
-// RUN: %clang_analyze_cc1 \
-// RUN:   -analyzer-checker=alpha.core.C11Lock \
-// RUN:   -analyzer-checker=alpha.unix.PthreadLock \
-// RUN:   -analyzer-config alpha.unix.PthreadLock:WarnOnLockOrderReversal=true \
-// RUN:   -verify=expected,lor %s
+// DEFINE: %{analyze} = %clang_analyze_cc1 %s \
+// DEFINE:   -analyzer-checker=alpha.core.C11Lock,alpha.unix.PthreadLock \
+// DEFINE:   -analyzer-checker=debug.ExprInspection
+
+// RUN: %{analyze} -DTHRD_SUCCESS=0 -verify=expected,known
+// RUN: %{analyze} -DTHRD_SUCCESS=4 -verify=expected,known,lor \
+// RUN:   -analyzer-config alpha.unix.PthreadLock:WarnOnLockOrderReversal=true
+// RUN: %{analyze} -verify=expected,unknown
 
 typedef int mtx_t;
 struct timespec;
 
+#ifdef THRD_SUCCESS
 enum {
-  // FIXME: The value if this enum is implementation defined. While all the
-  // implementations I am aware of using 0, the right solution would be to
-  // look this value up in the AST (and disable the check if it is not found).
-  thrd_success = 0,
+  thrd_success = THRD_SUCCESS,
   thrd_error = 2
 };
+#else
+#define thrd_success 4 // Not an enumerator, so the checker cannot use it.
+#endif
 
 int mtx_init(mtx_t *mutex, int type);
 int mtx_lock(mtx_t *mutex);
@@ -26,6 +26,8 @@ int mtx_timedlock(mtx_t *mutex,
 int mtx_trylock(mtx_t *mutex);
 int mtx_unlock(mtx_t *mutex);
 int mtx_destroy(mtx_t *mutex);
+
+void clang_analyzer_eval(int);
 
 mtx_t mtx1;
 mtx_t mtx2;
@@ -63,7 +65,7 @@ void bad5(void) {
 void bad6(void) {
   mtx_init(&mtx1, 0);
   if (mtx_trylock(&mtx1) != thrd_success)
-    mtx_unlock(&mtx1); // expected-warning {{This lock has already been unlocked}}
+    mtx_unlock(&mtx1); // known-warning {{This lock has already been unlocked}}
 }
 
 void bad7(void) {
@@ -95,4 +97,15 @@ void good3(void) {
   if (mtx_timedlock(&mtx, 0) == thrd_success)
     mtx_unlock(&mtx);
   mtx_destroy(&mtx);
+}
+
+void good4(void) {
+  clang_analyzer_eval(mtx_lock(&mtx1) == thrd_success); // known-warning {{TRUE}}
+  // unknown-warning@-1 {{TRUE}} unknown-warning@-1 {{FALSE}}
+}
+
+void good5(mtx_t *mtx) {
+  if (mtx_trylock(mtx) != thrd_success)
+    mtx_lock(mtx); // no-warning
+  mtx_unlock(mtx);
 }

@@ -95,7 +95,12 @@ public:
 class PthreadLockChecker : public Checker<check::PostCall, check::DeadSymbols,
                                           check::RegionChanges> {
 public:
-  enum LockingSemantics { NotApplicable = 0, PthreadSemantics, XNUSemantics };
+  enum LockingSemantics {
+    NotApplicable = 0,
+    PthreadSemantics,
+    XNUSemantics,
+    C11Semantics
+  };
   enum CheckerKind {
     CK_PthreadLockChecker,
     CK_FuchsiaLockChecker,
@@ -208,8 +213,7 @@ private:
       {{CDM::CLibrary, {"mtx_init"}, 2}, &PthreadLockChecker::InitAnyLock},
 
       // Acquire.
-      {{CDM::CLibrary, {"mtx_lock"}, 1},
-       &PthreadLockChecker::AcquirePthreadLock},
+      {{CDM::CLibrary, {"mtx_lock"}, 1}, &PthreadLockChecker::AcquireC11Lock},
 
       // Try.
       {{CDM::CLibrary, {"mtx_trylock"}, 1}, &PthreadLockChecker::TryC11Lock},
@@ -242,6 +246,8 @@ private:
   void AcquirePthreadLock(const CallEvent &Call, CheckerContext &C,
                           CheckerKind CheckKind) const;
   void AcquireXNULock(const CallEvent &Call, CheckerContext &C,
+                      CheckerKind CheckKind) const;
+  void AcquireC11Lock(const CallEvent &Call, CheckerContext &C,
                       CheckerKind CheckKind) const;
   void TryPthreadLock(const CallEvent &Call, CheckerContext &C,
                       CheckerKind CheckKind) const;
@@ -422,6 +428,13 @@ void PthreadLockChecker::AcquireXNULock(const CallEvent &Call,
                  XNUSemantics, CheckKind);
 }
 
+void PthreadLockChecker::AcquireC11Lock(const CallEvent &Call,
+                                        CheckerContext &C,
+                                        CheckerKind CheckKind) const {
+  AcquireLockAux(Call, C, Call.getArgExpr(0), Call.getArgSVal(0), false,
+                 C11Semantics, CheckKind);
+}
+
 void PthreadLockChecker::TryPthreadLock(const CallEvent &Call,
                                         CheckerContext &C,
                                         CheckerKind CheckKind) const {
@@ -445,7 +458,28 @@ void PthreadLockChecker::TryFuchsiaLock(const CallEvent &Call,
 void PthreadLockChecker::TryC11Lock(const CallEvent &Call, CheckerContext &C,
                                     CheckerKind CheckKind) const {
   AcquireLockAux(Call, C, Call.getArgExpr(0), Call.getArgSVal(0), true,
-                 PthreadSemantics, CheckKind);
+                 C11Semantics, CheckKind);
+}
+
+// thrd_success is implementation-defined, not necessarily 0.
+static std::optional<DefinedSVal> getC11SuccessCondition(ProgramStateRef State,
+                                                         const CallEvent &Call,
+                                                         CheckerContext &C) {
+  ASTContext &Ctx = C.getASTContext();
+  const auto *Success = Ctx.getTranslationUnitDecl()
+                            ->lookup(&Ctx.Idents.get("thrd_success"))
+                            .find_first<EnumConstantDecl>();
+  std::optional<NonLoc> RetVal = Call.getReturnValue().getAs<NonLoc>();
+  if (!Success || !RetVal ||
+      !Call.getResultType()->isIntegralOrEnumerationType())
+    return std::nullopt;
+  SValBuilder &SVB = C.getSValBuilder();
+  const APSIntType ResultTy =
+      SVB.getBasicValueFactory().getAPSIntType(Call.getResultType());
+  return SVB
+      .evalEQ(State, *RetVal,
+              SVB.makeIntVal(ResultTy.convert(Success->getInitVal())))
+      .getAs<DefinedSVal>();
 }
 
 void PthreadLockChecker::AcquireLockAux(const CallEvent &Call,
@@ -490,6 +524,16 @@ void PthreadLockChecker::AcquireLockAux(const CallEvent &Call,
       case XNUSemantics:
         std::tie(lockSucc, lockFail) = state->assume(*DefinedRetVal);
         break;
+      case C11Semantics: {
+        std::optional<DefinedSVal> Acquired =
+            getC11SuccessCondition(state, Call, C);
+        if (!Acquired) {
+          C.addTransition(state->remove<LockMap>(lockR));
+          return;
+        }
+        std::tie(lockSucc, lockFail) = state->assume(*Acquired);
+        break;
+      }
       default:
         llvm_unreachable("Unknown tryLock locking semantics");
       }
@@ -509,6 +553,12 @@ void PthreadLockChecker::AcquireLockAux(const CallEvent &Call,
     }
     // We might want to handle the case when the mutex lock function was inlined
     // and returned an Unknown or Undefined value.
+  } else if (Semantics == C11Semantics) {
+    if (std::optional<DefinedSVal> Acquired =
+            getC11SuccessCondition(state, Call, C)) {
+      lockSucc = state->assume(*Acquired, true);
+      assert(lockSucc);
+    }
   } else {
     // XNU locking semantics return void on non-try locks
     assert((Semantics == XNUSemantics) && "Unknown locking semantics");

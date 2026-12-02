@@ -1852,6 +1852,8 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   `lck_rw_try_lock_shared`) was treated as a successful acquisition instead of
   a non-zero one. (#GH246175)
 
+- Fixed false double-lock warnings from `alpha.core.C11Lock` when `thrd_success` is nonzero, as on FreeBSD and in LLVM libc. (#GH246176)
+
 % comment:
 % This is for the Static Analyzer.
 % Use `####` headings for subsections:
