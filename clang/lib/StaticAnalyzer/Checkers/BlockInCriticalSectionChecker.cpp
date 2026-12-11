@@ -195,9 +195,10 @@ private:
        {RoleKind::Unlock, LibraryKind::C11}},
       {{CDM::CLibrary, {"pthread_mutex_trylock"}, 1},
        {RoleKind::TryLock, LibraryKind::Pthread}},
-      {{CDM::CLibrary, {"mtx_trylock"}, 1}, {RoleKind::Lock, LibraryKind::C11}},
+      {{CDM::CLibrary, {"mtx_trylock"}, 1},
+       {RoleKind::TryLock, LibraryKind::C11}},
       {{CDM::CLibrary, {"mtx_timedlock"}, 2},
-       {RoleKind::Lock, LibraryKind::C11}},
+       {RoleKind::TryLock, LibraryKind::C11}},
       {{CDM::CXXMethod, {"lock_guard", "lock_guard"}},
        {RoleKind::Lock, LibraryKind::StdCXX, getObjectUnderConstruction}},
       {{CDM::CXXMethod, {"lock_guard", "~lock_guard"}},
@@ -224,6 +225,9 @@ private:
 
   using O_NONBLOCKValueTy = std::optional<int>;
   mutable std::optional<O_NONBLOCKValueTy> O_NONBLOCKValue;
+
+  using ThrdSuccessValueTy = std::optional<llvm::APSInt>;
+  mutable std::optional<ThrdSuccessValueTy> ThrdSuccessValue;
 
   void reportBlockInCritSection(const CallEvent &call, CheckerContext &C) const;
 
@@ -303,6 +307,15 @@ void BlockInCriticalSectionChecker::handleLock(const MemRegion *MutexRegion,
                   createCritSectionNote(MarkToAdd, Kind, C));
 }
 
+static std::optional<llvm::APSInt> lookupEnumConstant(ASTContext &Ctx,
+                                                      StringRef Name) {
+  if (const auto *Enumerator = Ctx.getTranslationUnitDecl()
+                                   ->lookup(&Ctx.Idents.get(Name))
+                                   .find_first<EnumConstantDecl>())
+    return Enumerator->getInitVal();
+  return std::nullopt;
+}
+
 std::optional<DefinedSVal>
 BlockInCriticalSectionChecker::getTryLockSuccessCondition(
     ProgramStateRef State, LibraryKind Library, NonLoc RetVal,
@@ -315,9 +328,18 @@ BlockInCriticalSectionChecker::getTryLockSuccessCondition(
   case LibraryKind::Pthread:
     SuccessValue = ResultIntTy.getZeroValue();
     break;
-  case LibraryKind::C11:
+  case LibraryKind::C11: {
+    // thrd_success is implementation-defined, not necessarily 0.
+    if (!ThrdSuccessValue)
+      ThrdSuccessValue = lookupEnumConstant(C.getASTContext(), "thrd_success");
+    const ThrdSuccessValueTy &ThrdSuccess = *ThrdSuccessValue;
+    if (!ThrdSuccess)
+      return std::nullopt;
+    SuccessValue = ResultIntTy.convert(*ThrdSuccess);
+    break;
+  }
   case LibraryKind::StdCXX:
-    llvm_unreachable("No try-lock function of this library is modeled");
+    llvm_unreachable("No C++ try-lock function is modeled");
   }
   return SVB.evalEQ(State, RetVal, SVB.makeIntVal(SuccessValue))
       .getAs<DefinedSVal>();

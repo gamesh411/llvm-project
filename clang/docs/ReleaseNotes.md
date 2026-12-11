@@ -1888,7 +1888,7 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - The CFG lifetime-end elements are now enabled by default. The analyzer models the end of
   an object's lifetime without explicitly needing the `cfg-lifetime=true` flag. (#GH228228)
 
-- Fixed false positives in `unix.BlockInCriticalSection` after failed calls to `pthread_mutex_trylock`.
+- Fixed false positives in `unix.BlockInCriticalSection` after failed calls to `pthread_mutex_trylock`, `mtx_trylock` or `mtx_timedlock`.
   The checker can miss blocking calls when `pthread_mutex_trylock` acquires a robust mutex and returns `EOWNERDEAD`.
 
 #### Moved checkers
